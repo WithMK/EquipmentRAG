@@ -109,7 +109,12 @@ class IngestionStore:
 
     @staticmethod
     def public(data):
-        return {k: v for k, v in data.items() if k not in {'chunk_ids', 'pending_ids'}}
+        result = {k: v for k, v in data.items() if k not in {'chunk_ids', 'pending_ids'}}
+        # Last confirmed index snapshot, including records retained on prepare
+        # failure. Pending writes are explicitly marked as potentially partial.
+        result['chunks'] = len(data['chunk_ids'])
+        result['index_consistent'] = not bool(data['pending_ids'])
+        return result
 
     def summary(self, namespace):
         documents = self.list(namespace)
@@ -121,6 +126,7 @@ class IngestionStore:
         return dict(namespace=namespace, observed_at=_now(), scope='managed_documents',
                     counts=counts, registered=len(documents) - counts['deleted'],
                     needs_indexing=len(required), chunks=sum(item['chunks'] for item in documents),
+                    inconsistent_documents=sum(not item['index_consistent'] for item in documents),
                     folder_scan_included=False)
 
     def search_blocked(self, filters):
@@ -164,7 +170,7 @@ class IngestionStore:
             data = dict(id=identity, namespace=namespace, filename=filename, project=project, equipment=equipment,
                         source_key=source_key, desired_state=desired, operation='index' if desired == 'active' else 'exclude',
                         sha256=digest, size=len(content), status='queued', error='', version=(old['version'] + 1 if old else 1),
-                        chunks=0, indexed_sha256=old['indexed_sha256'] if old else '', updated_at=_now(),
+                        chunks=len(old['chunk_ids']) if old else 0, indexed_sha256=old['indexed_sha256'] if old else '', updated_at=_now(),
                         chunk_ids=old['chunk_ids'] if old else [], pending_ids=old['pending_ids'] if old else [])
             db.execute('INSERT OR REPLACE INTO documents VALUES(?,?,?,?)', (identity, namespace, json.dumps(data), content))
             self.event(db, data, 'upload')

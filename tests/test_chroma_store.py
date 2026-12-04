@@ -72,6 +72,57 @@ class ChromaStoreTests(unittest.TestCase):
             modified_time="2026-01-01T00:00:00Z",
         )
 
+    def test_cold_document_delete_does_not_load_embedding_model(self):
+        from dataclasses import replace
+        from app.document_indexer import IncrementalDocumentIndexer
+        from test_api import _config
+        from test_document_indexer import FakeStore
+        class UnavailableEmbedding:
+            @property
+            def dimension(self):
+                raise AssertionError('embedding model must not load for deletion')
+        config = _config(self.temp_path)
+        config = replace(config, chromadb=self.config,
+                         document=replace(config.document, collection_name=self.config.collection_name))
+        store = self._store()
+        store.upsert([VectorRecord('owned', 'text', [1., 0., 0.], self._metadata('owned.cs')),
+                      VectorRecord('other', 'text', [1., 0., 0.], self._metadata('other.cs'))])
+        indexer = IncrementalDocumentIndexer(config, embedding=UnavailableEmbedding(), lexical_store=FakeStore())
+        indexer.delete_records(['owned'])
+        self.assertEqual([r.id for r in store.get_by_ids(['owned', 'other'])], ['other'])
+        # A maintenance handle must never bypass model dimension checks for future writes.
+        self.assertIsNone(indexer._vector_store)
+        with self.assertRaises(AssertionError):
+            indexer._get_vector_store()
+
+    def test_maintenance_open_never_creates_missing_collection(self):
+        store = PersistentChromaStore(self.config, None)
+        self.stores.append(store)
+        with self.assertRaises(VectorStoreError):
+            store.delete_by_ids(['owned'])
+        self.assertEqual(store._client.list_collections(), [])
+
+    def test_maintenance_handle_rejects_embedding_operations_even_after_open(self):
+        self._store().open()
+        store = PersistentChromaStore(self.config, None)
+        self.stores.append(store)
+        store.open()
+        self.assertEqual(store.expected_dimension, 3)
+        with self.assertRaisesRegex(VectorStoreError, 'Maintenance store'):
+            store.upsert([VectorRecord('x', 'text', [1., 0., 0.], self._metadata('x.cs'))])
+        with self.assertRaisesRegex(VectorStoreError, 'Maintenance store'):
+            store.search([1., 0., 0.], 1)
+        self.assertEqual(store.count(), 0)
+
+    def test_maintenance_rejects_invalid_persisted_dimension(self):
+        original = self._store()
+        original.open()
+        original._collection.modify(metadata={'embedding_dimension': True})
+        store = PersistentChromaStore(self.config, None)
+        self.stores.append(store)
+        with self.assertRaisesRegex(VectorStoreError, 'valid embedding dimension'):
+            store.delete_by_ids(['owned'])
+
     def test_upsert_search_and_persist_across_client_restart(self) -> None:
         store = self._store()
         inserted = store.upsert(
