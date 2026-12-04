@@ -143,7 +143,16 @@ class IncrementalDocumentIndexer:
         """Remove only journal-owned chunks from both search indexes."""
         if not owned_ids:
             return
-        for store in (self._get_vector_store(), self._get_lexical_store()):
+        # Maintenance needs the persisted dimension, not a loaded embedding
+        # model. Do not cache this handle: later writes must still validate the
+        # configured model's dimension through _get_vector_store().
+        vector = self._vector_store
+        if vector is None:
+            vector = PersistentChromaStore(
+                ChromaConfig(self._config.chromadb.path, self._document.collection_name),
+                None, metadata_type=DocumentChunkMetadata,
+            )
+        for store in (vector, self._get_lexical_store()):
             if store is not None:
                 store.delete_by_ids(owned_ids)
 
