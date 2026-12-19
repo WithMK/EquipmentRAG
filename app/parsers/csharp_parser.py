@@ -55,7 +55,8 @@ class CSharpStructureProvider(Protocol):
 class CSharpSourceScanner:
     """Recursively discover and decode C# files under a configured root."""
 
-    def __init__(self, config: SourceConfig) -> None:
+    def __init__(self, config: SourceConfig, *, strict: bool = False) -> None:
+        self._strict = strict
         self._config = config
         self._extensions = {
             extension.casefold()
@@ -65,13 +66,19 @@ class CSharpSourceScanner:
         }
         self._excluded = {name.casefold() for name in config.exclude_directories}
 
+    @staticmethod
+    def _walk_error(error: OSError) -> None:
+        raise CSharpSourceError(f"Unable to scan directory: {error.filename}") from error
+
     def scan(self) -> list[CSharpSourceFile]:
         root = self._config.path.resolve(strict=False)
         if not root.is_dir():
             raise CSharpSourceError(f"C# source directory not found: {root}")
 
         discovered: list[Path] = []
-        for current_root, directories, file_names in os.walk(root, topdown=True):
+        for current_root, directories, file_names in os.walk(
+            root, topdown=True, onerror=self._walk_error if self._strict else None
+        ):
             current_path = Path(current_root)
             directories[:] = sorted(
                 (

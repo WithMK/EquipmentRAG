@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -91,9 +92,59 @@ class EvaluationReport:
     recall_at_k: float
     mrr: float
     cases: tuple[EvaluationCaseResult, ...]
+    dataset_sha256: str = ""
+
+    @property
+    def complete_rate(self) -> float:
+        return sum(c.matched_count == c.expected_count for c in self.cases) / self.case_count
+
+    def _source_summary(self) -> dict[str, dict[str, float | int]]:
+        groups = {}
+        for kind in ("code", "document", "all"):
+            cases = [case for case in self.cases if case.source_type == kind]
+            if cases:
+                groups[kind] = {
+                    "case_count": len(cases),
+                    "hit_rate": sum(case.hit for case in cases) / len(cases),
+                    "complete_rate": sum(
+                        case.matched_count == case.expected_count for case in cases
+                    ) / len(cases),
+                }
+        return groups
+
+    def summary(self) -> dict[str, object]:
+        """Omit queries, file paths and retrieved metadata from the compact report."""
+        return {
+            "dataset_sha256": self.dataset_sha256,
+            "case_count": self.case_count,
+            "expected_count": self.expected_count,
+            "matched_count": self.matched_count,
+            "hit_rate": self.hit_rate,
+            "recall_at_k": self.recall_at_k,
+            "mrr": self.mrr,
+            "complete_rate": self.complete_rate,
+            "by_source_type": self._source_summary(),
+            "top_k_values": sorted({case.top_k for case in self.cases}),
+            "missed_ids": [c.case_id for c in self.cases if not c.hit],
+            "partial_ids": [
+                c.case_id for c in self.cases if c.hit and c.matched_count < c.expected_count
+            ],
+        }
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        return {**asdict(self), **self.summary()}
+
+
+def dataset_digest(cases: Sequence[EvaluationCase]) -> str:
+    data = json.dumps([asdict(case) for case in cases], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def search_settings(config: AppConfig) -> dict[str, object]:
+    settings = asdict(config.search)
+    settings.pop("lexical_path")
+    settings["reranker_enabled"] = settings.pop("reranker_model_path") is not None
+    return settings
 
 
 def load_evaluation_dataset(path: Path) -> tuple[EvaluationCase, ...]:
@@ -190,6 +241,7 @@ def evaluate_retrieval(
         recall_at_k=matched_count / expected_count,
         mrr=sum(result.reciprocal_rank for result in results) / case_count,
         cases=tuple(results),
+        dataset_sha256=dataset_digest(cases),
     )
 
 
@@ -200,6 +252,7 @@ def format_evaluation_report(report: EvaluationReport) -> str:
         f"Hit@K: {report.hit_rate:.4f}",
         f"Recall@K: {report.recall_at_k:.4f}",
         f"MRR: {report.mrr:.4f}",
+        f"Complete@K: {report.complete_rate:.4f}",
         f"Expected sources matched: {report.matched_count}/{report.expected_count}",
         "",
         "Per-case results:",

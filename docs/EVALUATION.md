@@ -99,3 +99,107 @@ Dataset으로 다시 측정합니다. 실제 설비 자료가 없는 외부 GitH
 - 검색 결과를 사람이 검토한 후 기대 Source로 등록
 - 같은 의미의 한국어·영어·약어 질문을 포함
 - Dataset 변경 이력과 평가에 사용한 Index/Model Version을 별도로 기록
+
+## Phase R0
+
+[전체 설계와 단계별 승인 조건](DOCUMENT_RAG_PLAN.md)에서 정한 기준선을 남긴다.
+저장소 루트에서 Python 3.12와 프로젝트 의존성을 준비한다. 모든 명령은 로컬에서 실행한다.
+
+### 1. 모델 없이 합성 자료 확인
+
+```powershell
+$cfg = 'examples/r0/config/hybrid.yaml'
+$set = 'examples/r0/cases.jsonl'
+python -m app baseline --config $cfg --dataset $set --output data/evaluation/lab-inputs.json
+python -m examples.r0.fts_baseline
+```
+
+첫 명령은 코드 8개·문서 10개·충돌 0개 그룹을 확인한다. 두 번째 명령은
+임시 디렉터리에서 기존 파서와 색인기를 이용해 SQLite FTS5만 평가한다.
+벡터는 저장하거나 채점하지 않는다. 유형별 순위의 역수를 기준으로 병합하고
+동점이면 코드를 먼저 둔다. 제품의 하이브리드 순위 융합과는 별도 시험이다.
+
+| K | 한 근거 이상 적중 | 기대 근거 회수 | 전체 근거 확보 | MRR |
+|---|---|---|---|---|
+| 1 | 20/26 | 20/34 | 12/26 | 0.769 |
+| 3 | 20/26 | 28/34 | 20/26 | 0.769 |
+| 5 | 20/26 | 28/34 | 20/26 | 0.769 |
+
+코드 8건, 한국어 표현 변형 8건, 복합 8건, 명시적 구판 2건이다.
+상위 5개에서 누락된 lab-02·08·11·14·20·23은 모두 문서 표현 변형이다.
+예를 들어 ‘진공이 잡히지 않을 때 점검 기록’은 ‘로더 진공 감지 실패’를 놓친다.
+이 값은 rc.4의 합성 기준선이며 실제 설비 정확도로 해석하지 않는다.
+검색 개선 시 질문과 정답을 고정하고 이전에 놓친 ID와 새로 틀린 ID를 함께 검토한다.
+
+### 2. 사내 입력 목록과 충돌 확인
+
+```powershell
+$cfg = 'D:/RagLab/config/site.yaml'
+$set = 'D:/RagLab/evaluation/approved.jsonl'
+$run = 'D:/RagLab/results/run-001'
+python -m app baseline --config $cfg --dataset $set --hash-models --output "$run/inputs.json"
+if ($LASTEXITCODE -ne 0) { throw '입력 목록과 충돌을 확인하세요.' }
+```
+
+- baseline은 색인 DB와 상태 JSON을 열지 않는다. 파일 목록은 원본 해시, 상대 경로,
+  문서의 보조 메타데이터 지문과 개정·현행 상태를 포함한다. 질문과 필터 형식을 검증하지만
+  정답이 실제로 존재하는지는 검색 평가와 담당자 검수로 확인한다.
+- --source-type은 code, document, all 중 선택한다. 기본 all은 코드와 활성화한 문서 폴더를
+  스캔한다. 문서 전용 환경은 document를 지정한다. --dataset은 선택 사항이다.
+  --json은 전체 목록을 표준 출력으로 보낸다. --output은 기존 파일을 덮어쓰지 않는다.
+- 종료 코드 0은 선택한 입력이 있고 현재 파일 간 충돌을 발견하지 못했다는 뜻이다.
+  1은 충돌 또는 전체 입력 0건, 2는 잘못된 설정·읽기 실패·출력 실패 등이다.
+  한 종류의 입력만 있어도 all은 0일 수 있으므로 counts를 확인한다.
+  이전 소유자, 관리형 업로드와 실제 색인 유실은 R1 대조 범위다.
+- settings_sha256은 해석된 검색·파싱·저장 설정과 경로를 포함한다. 모델의 폴더 존재 여부가
+  로딩 성공을 의미하지 않는다. --hash-models는 모델 파일 내용을 순차적으로 읽어
+  상대 경로별 해시 목록의 지문을 기록한다. 대용량 모델에서는 시간이 추가로 든다.
+  dataset_sha256은 파싱된 질문과 정답·필터의 순서 있는 목록에 대한 지문이며
+  inputs.json의 dataset.sha256과 대조할 수 있다.
+- 원본 변경과 게시를 멈춘 승인 사본에서 실행한다. 작업자·장비·Git 커밋·모델 버전과
+  색인 세대를 별도로 기록한다. 원문 내용을 생략한 보고서도 파일명과 대상 정보는 포함하므로
+  폐쇄망의 접근 제한 폴더에만 저장한다. Git 제외 규칙은 접근 통제를 대체하지 않는다.
+
+### 3. 같은 색인으로 검색 모드 비교
+
+운영 경로를 쓰지 않는다. 위 설정의 코드·문서 원본은 승인된 복사본으로 지정하고
+chromadb.path와 search.lexical_path는 모두 새로운 시험 경로로 설정한다.
+문서 색인 활성화와 sqlite_fts5 백엔드, 로컬 임베딩 모델을 확인한다.
+합성 자료로 시험할 때는 examples/r0 전체를 별도 폴더에 복사하고
+config/hybrid.yaml의 embedding.model_path를 수정한다.
+아래 index는 시험 DB를 생성하며 evaluate는 기존 저장소를 연다.
+
+```powershell
+python -m app index --config $cfg --source-type all
+if ($LASTEXITCODE -ne 0) { throw '시험 색인 실패' }
+foreach ($mode in @('semantic', 'hybrid')) {
+    python -m app evaluate --config $cfg --dataset $set --top-k 5 `
+      --search-mode $mode --summary-only --output "$run/$mode.json"
+    if ($LASTEXITCODE -ne 0) { throw "평가 실패 $mode" }
+}
+```
+
+- --summary-only는 질문·경로·검색 결과 상세를 제외하고 JSON을 출력·저장한다.
+  문항 ID는 남으므로 익명 ID를 쓴다. 기존 evaluate의 --output은 덮어쓰므로 매번
+  별도의 실행 폴더를 사용한다. 상세 오답 분석은 제한된 환경에서 --json으로 실행한다.
+- Complete@K는 모든 기대 조건을 충족한 질문 비율이다. --min-complete-rate로
+  전체 기준을 지정하면 미달 시 종료 코드 1을 반환한다. missed_ids는 적중 0건,
+  partial_ids는 일부 근거만 확보한 질문이다. by_source_type에서 유형별 비율을 본다.
+  한 결과가 여러 기대 조건을 충족할 수 있으므로 복합 질문에는 서로 구분되는
+  source_type과 파일·위치를 명시한다. R3의 90% 복합 기준은 복합 질문만 별도 채점한다.
+- top_k_values로 실제 K를 확인한다. 각 문항의 top_k가 CLI보다 우선한다.
+  모드 비교 시 모델·후보 배수·재정렬 설정과 원본은 고정한다.
+  추가로 잘못 끼어든 근거와 보류·인용 정확도는 자동 양성 지표만으로 판정할 수 없다.
+
+### 4. 현장 100문항 수집과 승인
+
+[수집 양식](../examples/r0/field-template.csv)을 사내 전용 위치에 복사한다.
+설비 담당자가 알람·식별자 20, 한국어 증상 20, C# 조건 15, 코드와 문서 복합 15,
+표·슬라이드·PDF 위치 10, 근거 없음·권한·개정 충돌 20건을 검수한다.
+같은 문서와 표현 변형은 한 그룹으로 묶어 개발용과 최종 평가용을 분리한다.
+해당 CSV는 검수 대장이며 evaluate 입력에는 위 JSONL 규격을 사용한다.
+
+정답이 있는 80건은 실제 검색 결과의 위치와 개정을 확인해 JSONL로 옮긴다.
+나머지 20건은 [수동 점검 예시](../examples/r0/manual-checks.md)를 참고해 별도 기록한다.
+기대 근거가 없는 문항을 임의의 정답으로 채우지 않는다. R0 현장 완료에는
+승인된 질문, 입력 지문, 두 모드의 결과, 실패 목록과 담당자 검토 기록이 필요하다.

@@ -12,6 +12,7 @@ from dataclasses import replace
 
 from app.api import ApiRequestError, serve as serve_api
 from app import __version__
+from app.baseline import BaselineError, build_baseline, save_baseline
 from app.chat import ConversationSession, build_search_filters, run_chat
 from app.config import AppConfig, ConfigError, load_config
 from app.document_indexer import (
@@ -23,6 +24,7 @@ from app.evaluation import (
     EvaluationError,
     evaluate_retrieval,
     format_evaluation_report,
+    search_settings,
 )
 from app.indexer import IncrementalSourceIndexer, IndexerError
 from app.rag_service import RagError, RagService, format_rag_answer, format_rag_sources
@@ -493,9 +495,28 @@ def _run_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_baseline(args: argparse.Namespace) -> int:
+    config = _load_command_config(args)
+    report = build_baseline(
+        config, source_type=args.source_type, hash_models=args.hash_models,
+        dataset=Path(args.dataset) if args.dataset else None,
+    )
+    if args.output:
+        save_baseline(config, Path(args.output), report)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"Source files: {report['counts']}")
+        print(f"Inventory SHA256: {report['inventory_sha256']}")
+        print(f"Collision groups: {len(report['collisions'])}")
+        for conflict in report["collisions"]:
+            print(f"  {conflict['reason']}: {conflict['paths']}")
+    return 1 if report["collisions"] or not report["files"] else 0
+
+
 def _run_evaluate(args: argparse.Namespace) -> int:
     config = _load_command_config(args)
-    for name in ("min_hit_rate", "min_recall", "min_mrr"):
+    for name in ("min_hit_rate", "min_recall", "min_mrr", "min_complete_rate"):
         value = getattr(args, name)
         if not 0 <= value <= 1:
             raise EvaluationError(
@@ -506,7 +527,8 @@ def _run_evaluate(args: argparse.Namespace) -> int:
         Path(args.dataset),
         default_top_k=args.top_k,
     )
-    payload = report.to_dict()
+    payload = report.summary() if args.summary_only else report.to_dict()
+    payload.update(app_version=__version__, search=search_settings(config))
     if args.output:
         output_path = Path(args.output).expanduser().resolve(strict=False)
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -516,13 +538,14 @@ def _run_evaluate(args: argparse.Namespace) -> int:
         )
     print(
         json.dumps(payload, ensure_ascii=False, indent=2)
-        if args.json
+        if args.json or args.summary_only
         else format_evaluation_report(report)
     )
     passed = (
         report.hit_rate >= args.min_hit_rate
         and report.recall_at_k >= args.min_recall
         and report.mrr >= args.min_mrr
+        and report.complete_rate >= args.min_complete_rate
     )
     if not passed:
         print("Evaluation quality threshold was not met.", file=sys.stderr)
@@ -629,6 +652,17 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--allow-remote", action="store_true")
     serve.set_defaults(handler=_run_serve)
 
+    baseline = commands.add_parser(
+        "baseline", help="Inventory filesystem inputs without loading models or opening indexes",
+    )
+    _add_config_arguments(baseline)
+    _add_source_type(baseline)
+    baseline.add_argument("--dataset", help="Validate an evaluation JSONL without retrieval")
+    baseline.add_argument("--hash-models", action="store_true", help="Hash model files")
+    baseline.add_argument("--output", help="Create a new local JSON report")
+    baseline.add_argument("--json", action="store_true")
+    baseline.set_defaults(handler=_run_baseline)
+
     evaluate = commands.add_parser(
         "evaluate",
         help="Measure offline retrieval quality from a JSONL dataset",
@@ -639,6 +673,10 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--min-hit-rate", type=float, default=0.0)
     evaluate.add_argument("--min-recall", type=float, default=0.0)
     evaluate.add_argument("--min-mrr", type=float, default=0.0)
+    evaluate.add_argument("--min-complete-rate", type=float, default=0.0)
+    evaluate.add_argument("--search-mode", choices=("semantic", "hybrid"))
+    evaluate.add_argument("--summary-only", action="store_true",
+                          help="JSON metrics and failure IDs without source details")
     evaluate.add_argument("--output")
     evaluate.add_argument("--json", action="store_true")
     evaluate.set_defaults(handler=_run_evaluate)
@@ -652,6 +690,7 @@ def main() -> int:
         return args.handler(args)
     except (
         ConfigError,
+        BaselineError,
         IndexerError,
         DocumentIndexerError,
         SearchError,
