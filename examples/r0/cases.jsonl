@@ -1,0 +1,26 @@
+{"id": "lab-01", "query": "E-024는 어떤 조건에서 발생해?", "source_type": "code", "expected": [{"source_type": "code", "file_name": "Align.cs", "method_name": "CheckAlignTimeout"}]}
+{"id": "lab-02", "query": "정렬축 응답이 늦을 때 기록할 데이터는?", "source_type": "document", "expected": [{"source_type": "document", "file_name": "Align-r2.md", "revision": "r2"}]}
+{"id": "lab-03", "query": "E-024 정렬 응답 지연 코드 조건과 문서 확인 항목", "source_type": "all", "expected": [{"source_type": "code", "file_name": "Align.cs", "method_name": "CheckAlignTimeout"}, {"source_type": "document", "file_name": "Align-r2.md", "revision": "r2"}]}
+{"id": "lab-04", "query": "CheckFineAlign에서 초과 판정 기준은?", "source_type": "code", "expected": [{"source_type": "code", "file_name": "AlignFine.cs", "method_name": "CheckFineAlign"}]}
+{"id": "lab-05", "query": "미세 조정 완료가 지연된 사례", "source_type": "document", "expected": [{"source_type": "document", "file_name": "AlignFine-r2.md", "revision": "r2"}]}
+{"id": "lab-06", "query": "E-0240 미세 정렬 응답 지연 코드 조건과 문서 확인 항목", "source_type": "all", "expected": [{"source_type": "code", "file_name": "AlignFine.cs", "method_name": "CheckFineAlign"}, {"source_type": "document", "file_name": "AlignFine-r2.md", "revision": "r2"}]}
+{"id": "lab-07", "query": "E-104 로더 진공 감지 실패 발생 조건", "source_type": "code", "expected": [{"source_type": "code", "file_name": "Loader.cs", "method_name": "CheckVacuum"}]}
+{"id": "lab-08", "query": "진공이 잡히지 않을 때 점검 기록", "source_type": "document", "expected": [{"source_type": "document", "file_name": "Loader-r2.md", "revision": "r2"}]}
+{"id": "lab-09", "query": "E-104 로더 진공 감지 실패 코드 조건과 문서 확인 항목", "source_type": "all", "expected": [{"source_type": "code", "file_name": "Loader.cs", "method_name": "CheckVacuum"}, {"source_type": "document", "file_name": "Loader-r2.md", "revision": "r2"}]}
+{"id": "lab-10", "query": "E-105는 어떤 조건에서 발생해?", "source_type": "code", "expected": [{"source_type": "code", "file_name": "Unloader.cs", "method_name": "CheckRelease"}]}
+{"id": "lab-11", "query": "제품이 떨어지지 않는 경우", "source_type": "document", "expected": [{"source_type": "document", "file_name": "Unloader-r2.md", "revision": "r2"}]}
+{"id": "lab-12", "query": "E-105 언로더 흡착 해제 지연 코드 조건과 문서 확인 항목", "source_type": "all", "expected": [{"source_type": "code", "file_name": "Unloader.cs", "method_name": "CheckRelease"}, {"source_type": "document", "file_name": "Unloader-r2.md", "revision": "r2"}]}
+{"id": "lab-13", "query": "WaitForHome에서 초과 판정 기준은?", "source_type": "code", "expected": [{"source_type": "code", "file_name": "Stage.cs", "method_name": "WaitForHome"}]}
+{"id": "lab-14", "query": "원점으로 못 돌아올 때 어떤 시각을 기록하나?", "source_type": "document", "expected": [{"source_type": "document", "file_name": "Stage-r2.md", "revision": "r2"}]}
+{"id": "lab-15", "query": "W-102 스테이지 원점 복귀 지연 코드 조건과 문서 확인 항목", "source_type": "all", "expected": [{"source_type": "code", "file_name": "Stage.cs", "method_name": "WaitForHome"}, {"source_type": "document", "file_name": "Stage-r2.md", "revision": "r2"}]}
+{"id": "lab-16", "query": "W-120 카메라 촬영 대기 초과 발생 조건", "source_type": "code", "expected": [{"source_type": "code", "file_name": "Camera.cs", "method_name": "CheckTrigger"}]}
+{"id": "lab-17", "query": "트리거 수신은 언제 확인하나?", "source_type": "document", "expected": [{"source_type": "document", "file_name": "Camera-r2.md", "revision": "r2"}]}
+{"id": "lab-18", "query": "W-120 카메라 촬영 대기 초과 코드 조건과 문서 확인 항목", "source_type": "all", "expected": [{"source_type": "code", "file_name": "Camera.cs", "method_name": "CheckTrigger"}, {"source_type": "document", "file_name": "Camera-r2.md", "revision": "r2"}]}
+{"id": "lab-19", "query": "E-312는 어떤 조건에서 발생해?", "source_type": "code", "expected": [{"source_type": "code", "file_name": "Transfer.cs", "method_name": "CheckTransfer"}]}
+{"id": "lab-20", "query": "반송이 끝나지 않은 이력", "source_type": "document", "expected": [{"source_type": "document", "file_name": "Transfer-r2.md", "revision": "r2"}]}
+{"id": "lab-21", "query": "E-312 이송 완료 지연 코드 조건과 문서 확인 항목", "source_type": "all", "expected": [{"source_type": "code", "file_name": "Transfer.cs", "method_name": "CheckTransfer"}, {"source_type": "document", "file_name": "Transfer-r2.md", "revision": "r2"}]}
+{"id": "lab-22", "query": "CheckBarcode에서 초과 판정 기준은?", "source_type": "code", "expected": [{"source_type": "code", "file_name": "Reader.cs", "method_name": "CheckBarcode"}]}
+{"id": "lab-23", "query": "바코드가 잘 안 읽히는 경우의 기록", "source_type": "document", "expected": [{"source_type": "document", "file_name": "Reader-r2.md", "revision": "r2"}]}
+{"id": "lab-24", "query": "E-402 바코드 해독 지연 코드 조건과 문서 확인 항목", "source_type": "all", "expected": [{"source_type": "code", "file_name": "Reader.cs", "method_name": "CheckBarcode"}, {"source_type": "document", "file_name": "Reader-r2.md", "revision": "r2"}]}
+{"id": "lab-25", "query": "Loader 구판 r1 기준", "source_type": "document", "expected": [{"file_name": "Loader-r1.md", "revision": "r1"}], "filters": {"document": {"revision": "r1", "unit": "Loader"}}}
+{"id": "lab-26", "query": "Align 구판 r1 기준", "source_type": "document", "expected": [{"file_name": "Align-r1.md", "revision": "r1"}], "filters": {"document": {"revision": "r1", "unit": "Align"}}}

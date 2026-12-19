@@ -24,6 +24,16 @@ document:
 Actual documents must remain outside the repository. OCR and image-only PDF
 files are not supported in this phase.
 
+## R0 preflight
+
+Run [baseline](EVALUATION.md#phase-r0) before indexing. On rc.4, document
+chunk IDs are scoped by equipment, case-folded document ID and chunk number.
+A different project or revision will not isolate a reused ID. Assign a distinct
+ID to every file and revision within an equipment scope. If collisions already
+exist, preserve the originals and rebuild in separate, verified storage.
+The preflight covers current folder inputs only. It does not protect index
+writes or inspect past owners, managed uploads or existing DB content.
+
 ## Revision sidecar
 
 Optional metadata is supplied next to a document as either

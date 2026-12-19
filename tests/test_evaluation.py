@@ -169,6 +169,11 @@ class RetrievalEvaluationTests(unittest.TestCase):
         )
 
         self.assertEqual(report.case_count, 2)
+        self.assertEqual(report.complete_rate, 0.5)
+        self.assertEqual(report.summary()["partial_ids"], ["document-half-recall"])
+        self.assertEqual(report.summary()["missed_ids"], [])
+        self.assertNotIn("vacuum manual", json.dumps(report.summary()))
+        self.assertNotIn("Loader.cs", json.dumps(report.summary()))
         self.assertEqual(report.matched_count, 2)
         self.assertEqual(report.expected_count, 3)
         self.assertEqual(report.hit_rate, 1.0)

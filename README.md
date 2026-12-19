@@ -1,11 +1,27 @@
 # EquipmentRAG
 
 Windows 폐쇄망에서 C# 설비 제어 Source와 기술 문서를 색인하고 로컬 LLM으로
-검색·분석하기 위한 RAG 시스템입니다. 현재 개발본은 `0.3.0-rc.3`입니다.
+검색·분석하기 위한 RAG 시스템입니다. 현재 개발본은 `0.3.0-rc.4`입니다.
 
 [자료 등록·자동 인덱싱](docs/MANAGED_INGESTION.md): A/O가 전달한 파일을 영속 대기열로
 접수해 기존 문서 검색 인덱스에 반영합니다. `--ingestion-root`와 별도 인증 키로 활성화합니다.
 기존 오프라인 배포 Bundle 문서는 rc.2 기준이며 새 코드가 포함된 Bundle은 별도 생성해야 합니다.
+
+## Phase R0 · 검색 품질 기준선
+
+[분석 결과와 R0~R4 설계](docs/DOCUMENT_RAG_PLAN.md) · [R0 실행과 현장 평가](docs/EVALUATION.md#phase-r0) · [Office 검수 범위](docs/OFFICE_DOCUMENT_RAG_PLAN.md)
+
+기본 설정에서는 문서 색인이 꺼져 있고 검색 모드는 semantic입니다. 아래 합성 예제는
+운영 설정이나 모델 없이 원본 충돌과 키워드 검색 기준선을 확인합니다. 두 번째 명령은
+임시 SQLite DB만 사용하며 하이브리드 검색 정확도를 측정하지 않습니다.
+
+```powershell
+python -m app baseline --config examples/r0/config/hybrid.yaml --dataset examples/r0/cases.jsonl
+python -m examples.r0.fts_baseline
+```
+
+R0의 충돌 검사는 별도 진단 명령입니다. 기존 index 명령은 충돌 문서를 자동으로
+차단하지 않으므로 진단에서 충돌이 확인되면 공유 색인 갱신을 중지합니다.
 
 ## 현재 범위
 

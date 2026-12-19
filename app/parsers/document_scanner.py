@@ -21,10 +21,15 @@ class DocumentScanError(RuntimeError):
 
 
 class DocumentScanner:
-    def __init__(self, config: DocumentConfig) -> None:
+    def __init__(self, config: DocumentConfig, *, strict: bool = False) -> None:
+        self._strict = strict
         self._config = config
         self._extensions = {value.casefold() for value in config.extensions}
         self._excluded = {value.casefold() for value in config.exclude_directories}
+
+    @staticmethod
+    def _walk_error(error: OSError) -> None:
+        raise DocumentScanError(f"Unable to scan directory: {error.filename}") from error
 
     def scan(self) -> list[DocumentSourceFile]:
         discovered: list[DocumentSourceFile] = []
@@ -41,7 +46,9 @@ class DocumentScanner:
         self, root: Path, multiple_roots: bool
     ) -> list[DocumentSourceFile]:
         values: list[DocumentSourceFile] = []
-        for current_root, directories, file_names in os.walk(root, topdown=True):
+        for current_root, directories, file_names in os.walk(
+            root, topdown=True, onerror=self._walk_error if self._strict else None
+        ):
             current_path = Path(current_root)
             directories[:] = sorted(
                 (
