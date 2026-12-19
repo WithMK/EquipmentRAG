@@ -11,7 +11,10 @@ from typing import Any
 from dataclasses import replace
 
 from app.api import ApiRequestError, serve as serve_api
-from app import __version__
+from app import __version__, generations
+from app.integrity import IntegrityError
+from app.embedding.embedding_service import EmbeddingError
+from app.vectorstore.chroma_store import VectorStoreError
 from app.baseline import BaselineError, build_baseline, save_baseline
 from app.chat import ConversationSession, build_search_filters, run_chat
 from app.config import AppConfig, ConfigError, load_config
@@ -49,6 +52,7 @@ def build_status(config: AppConfig) -> dict[str, object]:
 
     return {
         "version": __version__,
+        "generation_id": config.generation_id,
         "equipment": config.equipment.name,
         "project_root": str(config.project_root),
         "code_source": {
@@ -258,7 +262,8 @@ def _state_label(state: dict[str, object]) -> str:
 
 
 def _load_command_config(args: argparse.Namespace) -> AppConfig:
-    config = load_config(args.config)
+    config = (load_config(args.config, resolve_generation=False)
+              if args.command == "baseline" else load_config(args.config))
     if getattr(args, "chroma_path", None):
         config = replace(
             config,
@@ -348,6 +353,12 @@ def _run_index(args: argparse.Namespace) -> int:
         )
 
     shared_embedding = LocalEmbeddingService(config.embedding)
+    if (args.source_type == "all" and not args.dry_run
+            and config.document and config.document.enabled):
+        # Validate all document owners before even the code index can change.
+        IncrementalDocumentIndexer(config, embedding=shared_embedding).run(
+            dry_run=True, full_reindex=args.full
+        )
     reports: dict[str, object] = {}
     if args.source_type in {"code", "all"}:
         reports["code"] = IncrementalSourceIndexer(
@@ -493,6 +504,22 @@ def _run_serve(args: argparse.Namespace) -> int:
         allow_remote=args.allow_remote,
     )
     return 0
+
+
+def _run_integrity(args: argparse.Namespace) -> int:
+    if args.command == "check-index":
+        config = load_config(args.config)
+        report = generations.verify(config, args.source_type)
+    else:
+        config = load_config(args.config, resolve_generation=False)
+        if args.action == "build":
+            report = generations.build(config, args.source_type)
+        elif args.action == "activate":
+            report = generations.switch(config, args.id)
+        else:
+            report = generations.switch(config, rollback=True)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report.get("ok", True) else 1
 
 
 def _run_baseline(args: argparse.Namespace) -> int:
@@ -652,6 +679,21 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--allow-remote", action="store_true")
     serve.set_defaults(handler=_run_serve)
 
+    check = commands.add_parser("check-index", help="Audit a stopped folder index on a copy")
+    check.add_argument("--config", default="config/config.yaml")
+    _add_source_type(check)
+    check.set_defaults(handler=_run_integrity)
+    generations_cli = commands.add_parser("generation", help="Manage isolated folder indexes")
+    actions = generations_cli.add_subparsers(dest="action", required=True)
+    for action in ("build", "activate", "rollback"):
+        command = actions.add_parser(action)
+        command.add_argument("--config", required=True)
+        if action == "build":
+            _add_source_type(command)
+        elif action == "activate":
+            command.add_argument("--id", required=True)
+        command.set_defaults(handler=_run_integrity)
+
     baseline = commands.add_parser(
         "baseline", help="Inventory filesystem inputs without loading models or opening indexes",
     )
@@ -691,6 +733,10 @@ def main() -> int:
     except (
         ConfigError,
         BaselineError,
+        IntegrityError,
+        EmbeddingError,
+        VectorStoreError,
+        OSError,
         IndexerError,
         DocumentIndexerError,
         SearchError,

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Protocol
 
 from app.chunkers.csharp_chunker import CSharpChunk, CSharpChunker
+from app.index_guard import check_write, publishing, verify_skipped
 from app.config import AppConfig, load_config
 from app.embedding.embedding_service import EmbeddingError, LocalEmbeddingService
 from app.parsers.csharp_parser import (
@@ -129,7 +130,7 @@ class IncrementalSourceIndexer:
         state_path: Path | None = None,
     ) -> None:
         self._config = config
-        self._scanner = scanner or CSharpSourceScanner(config.source)
+        self._scanner = scanner or CSharpSourceScanner(config.source, strict=True)
         self._chunker = chunker or CSharpChunker(
             config.source.chunk_size,
             config.source.chunk_overlap,
@@ -144,6 +145,8 @@ class IncrementalSourceIndexer:
         return self._state_path
 
     def run(self, *, dry_run: bool = False, full_reindex: bool = False) -> IndexReport:
+        if not dry_run:
+            check_write(self._config, "code", IndexerError)
         try:
             sources = self._scanner.scan()
         except CSharpSourceError as exc:
@@ -153,6 +156,8 @@ class IncrementalSourceIndexer:
         if len(current) != len(sources):
             raise IndexerError("Source scanner returned duplicate relative paths")
 
+        if len({path.casefold() for path in current}) != len(current):
+            raise IndexerError("Conflicting case-insensitive code paths")
         previous, state_exists = self._load_state()
         fingerprint = _settings_fingerprint(self._config)
         settings_changed = (
@@ -191,6 +196,9 @@ class IncrementalSourceIndexer:
                 )
             )
 
+        if not dry_run:
+            verify_skipped(self._config, "code", previous, skipped_files,
+                           self._lexical_store, IndexerError)
         to_index = tuple((*new_files, *changed_files, *reindexed_files))
         prepared = self._prepare_chunks(current, to_index)
         prepared_chunk_count = sum(len(chunks) for _, chunks in prepared)
@@ -221,85 +229,87 @@ class IncrementalSourceIndexer:
             )
 
         records_by_file = self._embed_prepared(prepared)
-        reset_equipment = not state_exists or effective_full
-        deleted_chunk_count = 0
-        upserted_chunk_count = 0
+        with publishing(self._config, "code", IndexerError,
+                        self._state_path, previous, state_exists):
+            reset_equipment = not state_exists or effective_full
+            deleted_chunk_count = 0
+            upserted_chunk_count = 0
 
-        if reset_equipment or deleted_files or prepared:
-            store = self._get_vector_store()
-            if reset_equipment:
-                deleted_chunk_count += store.delete_by_equipment(
-                    self._config.equipment.name
-                )
-            else:
-                for relative_path in deleted_files:
-                    deleted_chunk_count += store.delete_by_file_path(
-                        previous.files[relative_path].file_path,
-                        equipment=self._config.equipment.name,
+            if reset_equipment or deleted_files or prepared:
+                store = self._get_vector_store()
+                if reset_equipment:
+                    deleted_chunk_count += store.delete_by_equipment(
+                        self._config.equipment.name
                     )
+                else:
+                    for relative_path in deleted_files:
+                        deleted_chunk_count += store.delete_by_file_path(
+                            previous.files[relative_path].file_path,
+                            equipment=self._config.equipment.name,
+                        )
+                    for source, _ in prepared:
+                        old_state = previous.files.get(source.relative_path)
+                        file_path = (
+                            old_state.file_path if old_state is not None else str(source.path)
+                        )
+                        deleted_chunk_count += store.delete_by_file_path(
+                            file_path,
+                            equipment=self._config.equipment.name,
+                        )
+
                 for source, _ in prepared:
-                    old_state = previous.files.get(source.relative_path)
-                    file_path = (
-                        old_state.file_path if old_state is not None else str(source.path)
-                    )
-                    deleted_chunk_count += store.delete_by_file_path(
-                        file_path,
-                        equipment=self._config.equipment.name,
-                    )
+                    records = records_by_file[source.relative_path]
+                    if records:
+                        upserted_chunk_count += store.upsert(records)
 
+                lexical_store = self._get_lexical_store()
+                if lexical_store is not None:
+                    try:
+                        if reset_equipment:
+                            lexical_store.delete_where({'equipment': self._config.equipment.name, 'source_type': 'code'})
+                        else:
+                            for relative_path in deleted_files:
+                                lexical_store.delete_by_file_path(
+                                    previous.files[relative_path].file_path,
+                                    equipment=self._config.equipment.name,
+                                )
+                            for source, _ in prepared:
+                                old_state = previous.files.get(source.relative_path)
+                                file_path = (
+                                    old_state.file_path
+                                    if old_state is not None
+                                    else str(source.path)
+                                )
+                                lexical_store.delete_by_file_path(
+                                    file_path,
+                                    equipment=self._config.equipment.name,
+                                )
+                        for source, _ in prepared:
+                            records = records_by_file[source.relative_path]
+                            if records:
+                                lexical_store.upsert(records)
+                    except LexicalStoreError as exc:
+                        raise IndexerError("Unable to synchronize lexical index") from exc
+
+            next_files: dict[str, IndexedFileState] = {
+                path: previous.files[path] for path in skipped_files
+            }
             for source, _ in prepared:
                 records = records_by_file[source.relative_path]
-                if records:
-                    upserted_chunk_count += store.upsert(records)
+                next_files[source.relative_path] = IndexedFileState(
+                    file_hash=source.file_hash,
+                    file_path=str(source.path),
+                    chunk_ids=tuple(record.id for record in records),
+                )
 
-            lexical_store = self._get_lexical_store()
-            if lexical_store is not None:
-                try:
-                    if reset_equipment:
-                        lexical_store.delete_where({'equipment': self._config.equipment.name, 'source_type': 'code'})
-                    else:
-                        for relative_path in deleted_files:
-                            lexical_store.delete_by_file_path(
-                                previous.files[relative_path].file_path,
-                                equipment=self._config.equipment.name,
-                            )
-                        for source, _ in prepared:
-                            old_state = previous.files.get(source.relative_path)
-                            file_path = (
-                                old_state.file_path
-                                if old_state is not None
-                                else str(source.path)
-                            )
-                            lexical_store.delete_by_file_path(
-                                file_path,
-                                equipment=self._config.equipment.name,
-                            )
-                    for source, _ in prepared:
-                        records = records_by_file[source.relative_path]
-                        if records:
-                            lexical_store.upsert(records)
-                except LexicalStoreError as exc:
-                    raise IndexerError("Unable to synchronize lexical index") from exc
-
-        next_files: dict[str, IndexedFileState] = {
-            path: previous.files[path] for path in skipped_files
-        }
-        for source, _ in prepared:
-            records = records_by_file[source.relative_path]
-            next_files[source.relative_path] = IndexedFileState(
-                file_hash=source.file_hash,
-                file_path=str(source.path),
-                chunk_ids=tuple(record.id for record in records),
+            self._write_state(
+                IndexState(
+                    equipment=self._config.equipment.name,
+                    collection_name=self._config.chromadb.collection_name,
+                    settings_fingerprint=fingerprint,
+                    files=next_files,
+                )
             )
-
-        self._write_state(
-            IndexState(
-                equipment=self._config.equipment.name,
-                collection_name=self._config.chromadb.collection_name,
-                settings_fingerprint=fingerprint,
-                files=next_files,
-            )
-        )
         return IndexReport(
             dry_run=False,
             full_reindex=effective_full,

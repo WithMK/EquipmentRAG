@@ -12,7 +12,7 @@ from pathlib import Path
 from app import __version__
 from app.api import ApiRequestError, build_json_filters
 from app.config import AppConfig
-from app.document_indexer import _chunk_id
+from app.ownership import conflicts
 from app.evaluation import (
     EvaluationError, dataset_digest, load_evaluation_dataset, search_settings,
 )
@@ -50,7 +50,7 @@ def _model(path: Path, hash_models: bool) -> dict:
 
 def _inventory(config: AppConfig, source_type: str) -> tuple[list, list]:
     files = []
-    owners = defaultdict(list)
+    collisions = []
     paths = defaultdict(list)
     if source_type in ("code", "all"):
         for source in CSharpSourceScanner(config.source, strict=True).scan():
@@ -63,12 +63,12 @@ def _inventory(config: AppConfig, source_type: str) -> tuple[list, list]:
     if source_type == "document" and not (document and document.enabled):
         raise BaselineError("Document indexing is disabled")
     if source_type != "code" and document and document.enabled:
-        for source in DocumentScanner(document, strict=True).scan():
+        sources = DocumentScanner(document, strict=True).scan()
+        collisions = conflicts(sources, config.equipment.name, versioned=bool(config.generation_root))
+        for source in sources:
             # Same defaults, scalar normalization and physical key as the indexer.
             doc = build_normalized_document(source, [])
             equipment = doc.equipment or config.equipment.name
-            key = _chunk_id(equipment, doc.document_id, 0)
-            owners[key].append(source.relative_path)
             paths[source.relative_path].append(source.relative_path)
             files.append({
                 "kind": "document", "path": source.relative_path,
@@ -78,11 +78,10 @@ def _inventory(config: AppConfig, source_type: str) -> tuple[list, list]:
                 "status": doc.document_status, "is_latest": doc.is_latest,
                 "implicit_latest": source.metadata.get("is_latest") is None,
             })
-    collisions = [
-        {"reason": reason, "paths": sorted(group)}
-        for reason, groups in (("duplicate_path", paths), ("chunk_key", owners))
-        for group in groups.values() if len(group) > 1
-    ]
+    collisions.extend(
+        {"reason": "duplicate_path", "paths": sorted(group)}
+        for group in paths.values() if len(group) > 1
+    )
     return sorted(files, key=lambda row: (row["kind"], row["path"])), collisions
 
 
@@ -129,6 +128,8 @@ def save_baseline(config: AppConfig, output: Path, report: dict) -> None:
     """Only create a new JSON file outside source, model and index locations."""
     output = output.expanduser().resolve()
     protected = [config.source.path, config.chromadb.path, config.embedding.model_path]
+    if config.generation_root:
+        protected.append(config.generation_root)
     if config.document:
         protected.extend(config.document.source_paths)
     if config.search.reranker_model_path:

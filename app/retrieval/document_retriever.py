@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
+from app.index_guard import check_read
 from app.config import AppConfig, ChromaConfig
 from app.embedding.embedding_service import EmbeddingError, LocalEmbeddingService
 from app.models.document_models import DocumentChunkMetadata
@@ -161,6 +162,7 @@ class DocumentRetriever:
         top_k: int | None = None,
         filters: DocumentSearchFilters | None = None,
     ) -> list[DocumentSearchResult]:
+        check_read(self._config, "document", DocumentRetrievalError)
         if not isinstance(query, str) or not query.strip():
             raise DocumentRetrievalError("query must be a non-empty string")
         limit = self._config.search.top_k if top_k is None else top_k
@@ -193,6 +195,7 @@ class DocumentRetriever:
         top_k: int,
         filters: DocumentSearchFilters | None = None,
     ) -> list[DocumentSearchResult]:
+        check_read(self._config, "document", DocumentRetrievalError)
         if not isinstance(query, str) or not query.strip():
             raise DocumentRetrievalError("query must be a non-empty string")
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:

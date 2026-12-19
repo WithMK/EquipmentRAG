@@ -228,6 +228,14 @@ class PersistentChromaStore:
             self._client = client
             self._collection = collection
 
+    def close(self) -> None:
+        """Release a privately owned client before inspecting a staged snapshot."""
+        with self._load_lock:
+            if self._client is not None:
+                self._client.close()
+                self._client = None
+                self._collection = None
+
     def count(self) -> int:
         collection = self._get_collection()
         try:
