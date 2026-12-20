@@ -149,18 +149,13 @@ class SQLiteFtsStore:
             raise LexicalStoreError("records must be a sequence")
         if not records:
             raise LexicalStoreError("records must not be empty")
-        values = [self._record_row(record) for record in records]
-        ids = [value[0] for value in values]
+        ids = [_non_empty(record.id, "record.id") for record in records]
         if len(set(ids)) != len(ids):
             raise LexicalStoreError("records must not contain duplicate ids")
         connection = self._get_connection()
-        placeholders = ",".join("?" for _ in ids)
         try:
             with self._lock, connection:
-                connection.execute(
-                    f"DELETE FROM chunks_fts WHERE chunk_id IN ({placeholders})",
-                    ids,
-                )
+                self._delete_batches(connection, ids)
                 connection.executemany(
                     """
                     INSERT INTO chunks_fts(
@@ -171,25 +166,34 @@ class SQLiteFtsStore:
                         search_text
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    values,
+                    (self._record_row(record) for record in records),
                 )
         except sqlite3.Error as exc:
             raise LexicalStoreError("Unable to upsert lexical records") from exc
-        return len(values)
+        return len(ids)
+
+    @staticmethod
+    def _delete_batches(connection, ids):
+        # Stay below SQLite's per-statement parameter limit on Windows too.
+        size = max(1, min(900, connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)))
+        deleted = 0
+        for start in range(0, len(ids), size):
+            batch = ids[start:start + size]
+            placeholders = ",".join("?" for _ in batch)
+            cursor = connection.execute(
+                f"DELETE FROM chunks_fts WHERE chunk_id IN ({placeholders})", batch
+            )
+            deleted += max(0, cursor.rowcount)
+        return deleted
 
     def delete_by_ids(self, ids: Sequence[str]) -> int:
         values = _validated_ids(ids)
         connection = self._get_connection()
-        placeholders = ",".join("?" for _ in values)
         try:
             with self._lock, connection:
-                cursor = connection.execute(
-                    f"DELETE FROM chunks_fts WHERE chunk_id IN ({placeholders})",
-                    values,
-                )
+                return self._delete_batches(connection, values)
         except sqlite3.Error as exc:
             raise LexicalStoreError("Unable to delete lexical records") from exc
-        return max(0, int(cursor.rowcount))
 
     def delete_by_equipment(self, equipment: str) -> int:
         return self.delete_where({"equipment": _non_empty(equipment, "equipment")})

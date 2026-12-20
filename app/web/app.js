@@ -36,8 +36,12 @@ form.addEventListener("submit", async (event) => {
     byId("query").focus();
     return;
   }
-  if (state.controller) state.controller.abort();
-  state.controller = new AbortController();
+  if (state.controller) return;
+  const controller = new AbortController();
+  controller.id = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, "0")).join("");
+  controller.key = byId("reader-key").value;
+  state.controller = controller;
   const requestMode = state.mode;
   setLoading(true);
   resetResult();
@@ -57,26 +61,57 @@ form.addEventListener("submit", async (event) => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        ...(byId("reader-key").value ? {Authorization: "Bearer " + byId("reader-key").value} : {}),
+        "X-Request-ID": controller.id,
+        ...(controller.key ? {Authorization: "Bearer " + controller.key} : {}),
       },
       redirect: "error",
       body: JSON.stringify(payload),
-      signal: state.controller.signal,
+      signal: controller.signal,
     });
     const data = await response.json();
+    if (controller.signal.aborted) return;
+    if (response.status === 429) throw new Error("요청이 많습니다. 잠시 후 다시 시도하세요.");
     if (response.status === 401) throw new Error("읽기 전용 키를 확인하세요.");
     if (response.status === 403) throw new Error("승인된 설비와 자료 범위를 확인하세요.");
     if (!response.ok) throw new Error(data.error || `요청 실패 (${response.status})`);
     renderResult(data, requestMode);
   } catch (error) {
-    if (error.name !== "AbortError") showError(error.message || "요청을 처리할 수 없습니다.");
+    if (!controller.signal.aborted && error.name !== "AbortError") showError(error.message || "요청을 처리할 수 없습니다.");
   } finally {
-    setLoading(false);
+    if (state.controller === controller) {
+      state.controller = null;
+      setLoading(false);
+    }
   }
 });
 
+function cancelRequest() {
+  const controller = state.controller;
+  if (!controller) return;
+  state.controller = null;
+  controller.abort();
+  setLoading(false);
+  fetch("/v1/cancel", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(controller.key ? {Authorization: "Bearer " + controller.key} : {}),
+    },
+    redirect: "error",
+    body: JSON.stringify({request_id: controller.id}),
+  }).catch(() => {});
+}
+
+byId("cancel-button").addEventListener("click", () => {
+  cancelRequest();
+  resetResult();
+  notice.querySelector("strong").textContent = "요청 취소";
+  notice.querySelector("p").textContent = "결과 표시를 중단했습니다. 이미 시작된 모델 연산은 끝날 때까지 계속될 수 있습니다.";
+  resultSummary.textContent = "새 질문을 입력할 수 있습니다.";
+});
+
 byId("reader-key").addEventListener("input", () => {
-  state.controller?.abort();
+  cancelRequest();
   resetResult();
   sourcesList.replaceChildren();
   answerText.textContent = modelLabel.textContent = resultSummary.textContent = "";
@@ -216,6 +251,7 @@ function showError(message) {
 
 function setLoading(loading) {
   submitButton.disabled = loading;
+  byId("cancel-button").hidden = !loading;
   submitLabel.textContent = loading
     ? "처리 중..."
     : state.mode === "answer"

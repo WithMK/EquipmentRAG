@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 
-from app import generations
+from app import generations, snapshot
 from app.config import ConfigError, load_config
 from app.document_indexer import DocumentIndexerError, IncrementalDocumentIndexer
 from app.ingestion import IngestionError, IngestionWorker
@@ -65,6 +65,41 @@ class GenerationTests(unittest.TestCase):
 
     def build(self, kind="document"):
         return generations.build(self.config, kind, embedding=FakeEmbedding())["id"]
+
+    def test_cold_snapshot_restore_requires_missing_root_and_matching_manifest(self):
+        identity = self.build("all")
+        generations.switch(self.config, identity)
+        backup = self.root / "backup"
+        with self.assertRaises(ConfigError):
+            snapshot.backup(self.config, self.docs / "forbidden")
+        report = snapshot.backup(self.config, backup)
+        digest = report["manifest_sha256"]
+        with self.assertRaisesRegex(IntegrityError, "overwrite"):
+            snapshot.restore(self.config, backup, digest)
+        self.config.generation_root.rename(self.root / "preserved")
+        with self.assertRaisesRegex(IntegrityError, "manifest"):
+            snapshot.restore(self.config, backup, "f"*64)
+        seal = backup / identity / "sealed.json"
+        original = seal.read_bytes()
+        seal.write_bytes(original + b" ")
+        with self.assertRaisesRegex(IntegrityError, "damaged"):
+            snapshot.restore(self.config, backup, digest)
+        self.assertFalse(self.config.generation_root.exists())
+        seal.write_bytes(original)
+        snapshot.restore(self.config, backup, digest)
+        restored = load_config(self.path)
+        self.assertEqual(restored.generation_id, identity)
+        self.assertTrue(generations.verify(restored)["ok"])
+
+    def test_cold_restore_does_not_activate_if_input_changed(self):
+        generations.switch(self.config, self.build())
+        destination = self.root / "backup"
+        report = snapshot.backup(self.config, destination)
+        self.config.generation_root.rename(self.root / "preserved")
+        (self.docs / "Align-r2.md").write_text("new input")
+        with self.assertRaises(IntegrityError):
+            snapshot.restore(self.config, destination, report["manifest_sha256"])
+        self.assertFalse(self.pointer.exists())
 
     def test_isolated_keys_and_single_owner_deletion(self):
         for file, project in (("a", "alpha"), ("b", "beta")):

@@ -63,7 +63,7 @@ def prepare_assets(
         ],
     }
     contents_text = json.dumps(contents, ensure_ascii=False, indent=2) + "\n"
-    (output / "ASSET_CONTENTS.json").write_text(contents_text, encoding="utf-8")
+    (output / "ASSET_CONTENTS.json").write_bytes(contents_text.encode("utf-8"))
 
     with zipfile.ZipFile(
         archive_path,
@@ -96,6 +96,7 @@ def prepare_assets(
         "archive_name": archive_name,
         "archive_bytes": sum(entry["bytes"] for entry in part_entries),
         "archive_sha256": archive_sha256,
+        "manifest_sha256": _sha256(output / "ASSET_CONTENTS.json"),
         "part_size_bytes": part_size_bytes,
         "model_file_count": model_count,
         "wheel_file_count": wheel_count,
@@ -117,9 +118,11 @@ def prepare_assets(
 def _asset_files(project: Path, *, allow_missing_wheels: bool) -> tuple[Path, ...]:
     files: list[Path] = []
     for directory in (project / "models", project / "wheels"):
+        if directory.is_symlink() or directory.is_junction():
+            raise AssetBundleError("Asset folders cannot be links")
         if directory.is_dir():
             for path in directory.rglob("*"):
-                if path.is_symlink():
+                if path.is_symlink() or path.is_junction():
                     raise AssetBundleError(f"Symbolic links are not allowed: {path}")
                 if path.is_file():
                     files.append(path)
@@ -191,6 +194,7 @@ def _transfer_readme(info: dict[str, object]) -> str:
         "The helper verifies every part and the complete archive before extraction.\n"
         f"Archive: {info['archive_name']}\n"
         f"SHA-256: {info['archive_sha256']}\n"
+        f"ASSET_CONTENTS.json SHA-256: {info['manifest_sha256']}\n"
         f"Model files: {info['model_file_count']}\n"
         f"Wheel files: {info['wheel_file_count']}\n"
     )

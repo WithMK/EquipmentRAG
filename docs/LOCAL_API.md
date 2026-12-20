@@ -23,6 +23,10 @@ python -m app serve `
 보호 모드에서 대화 이력과 별도 검색문은 거부됩니다. 내장 HTTP에는 TLS가 없습니다.
 응답의 finish_reason은 [보류 계약](READ_ACCESS.md#보류-계약)에 따라 처리하세요.
 
+## 준비 상태와 요청 취소
+
+[운영 API](OPERATIONS_R4.md#2-상태-진단과-취소)에서 `POST /v1/ready`, `X-Request-ID`, `POST /v1/cancel`과 409·429·503 처리 방법을 확인합니다.
+
 ## Health Check
 
 Health Check는 Embedding 모델이나 LLM을 로드하지 않습니다.

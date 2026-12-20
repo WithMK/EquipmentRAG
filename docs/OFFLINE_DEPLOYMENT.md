@@ -2,6 +2,8 @@
 
 이 문서는 외부 개발용 GitHub Repository를 Windows 폐쇄망으로 반입하고, Python Package와 로컬 모델만으로 EquipmentRAG를 실행하는 절차를 설명합니다. 실제 설비 Source, 사내 문서, ChromaDB와 운영 로그는 외부망에 두지 않습니다.
 
+rc.5의 분할 자산 검증, 신규 가상환경 설치와 발행 세대 복원은 [R4 운영 절차](OPERATIONS_R4.md)를 따릅니다.
+
 ## 1. 반입 원칙
 
 외부망과 폐쇄망의 자산을 다음처럼 분리합니다.

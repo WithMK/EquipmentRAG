@@ -36,7 +36,10 @@ def reassemble(bundle_root: Path, *, extract_to: Path | None = None) -> Path:
                         destination.write(block)
     _verify_file(archive, info["archive_sha256"])
     if extract_to is not None:
-        _safe_extract(archive, extract_to.expanduser().resolve(strict=False))
+        destination = extract_to.expanduser()
+        if destination.is_symlink() or destination.is_junction():
+            raise ReassemblyError("Refusing to extract to a link")
+        _safe_extract(archive, destination.resolve(strict=False))
     return archive
 
 
@@ -79,6 +82,9 @@ def _verify_file(path: Path, expected: str) -> None:
 
 def _safe_extract(archive: Path, target: Path) -> None:
     target.mkdir(parents=True, exist_ok=True)
+    if any(target.iterdir()):
+        raise ReassemblyError("Use an empty extraction directory")
+    seen = set()
     with zipfile.ZipFile(archive) as source:
         for member in source.infolist():
             relative = PurePosixPath(member.filename)
@@ -86,10 +92,14 @@ def _safe_extract(archive: Path, target: Path) -> None:
             if (
                 relative.is_absolute()
                 or ".." in relative.parts
-                or (relative.parts and ":" in relative.parts[0])
+                or not relative.parts
+                or ":" in member.filename or "\\" in member.filename
+                or relative.as_posix().casefold() in seen
+                or any(part.endswith((" ", ".")) for part in relative.parts)
                 or unix_mode & 0o170000 == 0o120000
             ):
                 raise ReassemblyError(f"Unsafe archive path: {member.filename}")
+            seen.add(relative.as_posix().casefold())
             destination = (target / Path(*relative.parts)).resolve(strict=False)
             if not destination.is_relative_to(target):
                 raise ReassemblyError(f"Unsafe archive target: {member.filename}")

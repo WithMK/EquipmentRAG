@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Protocol
@@ -339,6 +340,8 @@ class RagService:
         max_tokens: int | None = None,
         conversation: Sequence[ChatMessage] = (),
         retrieval_query: str | None = None,
+        _read_window=None,
+        _checkpoint=None,
     ) -> RagAnswer:
         normalized_question = _validate_question(question)
         normalized_retrieval_query = (
@@ -348,12 +351,15 @@ class RagService:
         )
         normalized_conversation = _validate_conversation(conversation)
         _validate_options(top_k, temperature, max_tokens)
-        sources = self.retrieve(
-            normalized_retrieval_query,
-            _for_answer=True,
-            top_k=top_k,
-            filters=filters,
-        )
+        # API retrieval shares the writer lock. The immutable evidence snapshot
+        # can be passed to a slow answer provider outside that critical section.
+        with _read_window if _read_window is not None else nullcontext():
+            sources = self.retrieve(
+                normalized_retrieval_query,
+                _for_answer=True,
+                top_k=top_k,
+                filters=filters,
+            )
 
         if not sources:
             return RagAnswer(
@@ -390,6 +396,8 @@ class RagService:
             *normalized_conversation,
             ChatMessage("user", _build_user_message(normalized_question, sources)),
         )
+        if _checkpoint is not None:
+            _checkpoint()
         try:
             if self._llm_client is None:
                 self._llm_client = create_llm_client(self._config.llm)
