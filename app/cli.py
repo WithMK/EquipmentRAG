@@ -543,7 +543,7 @@ def _run_baseline(args: argparse.Namespace) -> int:
 
 def _run_evaluate(args: argparse.Namespace) -> int:
     config = _load_command_config(args)
-    for name in ("min_hit_rate", "min_recall", "min_mrr", "min_complete_rate"):
+    for name in ("min_hit_rate", "min_recall", "min_mrr", "min_complete_rate", "min_mixed_complete_rate"):
         value = getattr(args, name)
         if not 0 <= value <= 1:
             raise EvaluationError(
@@ -573,6 +573,10 @@ def _run_evaluate(args: argparse.Namespace) -> int:
         and report.recall_at_k >= args.min_recall
         and report.mrr >= args.min_mrr
         and report.complete_rate >= args.min_complete_rate
+        and (not args.min_mixed_complete_rate or (
+            report.mixed_complete_rate is not None
+            and report.mixed_complete_rate >= args.min_mixed_complete_rate
+        ))
     )
     if not passed:
         print("Evaluation quality threshold was not met.", file=sys.stderr)
@@ -716,6 +720,10 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate.add_argument("--min-recall", type=float, default=0.0)
     evaluate.add_argument("--min-mrr", type=float, default=0.0)
     evaluate.add_argument("--min-complete-rate", type=float, default=0.0)
+    evaluate.add_argument(
+        "--min-mixed-complete-rate", type=float, default=0.0,
+        help="Require complete evidence for cases expecting both code and document (0 disables)",
+    )
     evaluate.add_argument("--search-mode", choices=("semantic", "hybrid"))
     evaluate.add_argument("--summary-only", action="store_true",
                           help="JSON metrics and failure IDs without source details")

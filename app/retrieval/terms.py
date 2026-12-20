@@ -1,0 +1,101 @@
+"""Offline query rules. Never rewrite the question, indexed text or scope filters."""
+import re
+from collections.abc import Sequence
+
+Aliases = Sequence[tuple[str, tuple[str, ...]]]
+# ASCII boundaries allow Korean particles directly after an alarm or C# name.
+ALARM = re.compile(
+    r"(?<![A-Za-z0-9_-])([A-Za-z]{1,8}-[0-9]{1,8}|(?:E|W|ALM|ERR)_?[0-9]{3,8})(?![A-Za-z0-9_-])",
+    re.ASCII | re.I,
+)
+_WORD = re.compile(r"[A-Za-z0-9_]+|[가-힣]+")
+_QUALIFIED = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_]*(?:[-.][A-Za-z0-9_]+)+")
+_PARTICLE = re.compile(
+    r"(?:으로부터|에서부터|에서는|에서도|으로는|으로|에서|까지|부터|에게|보다|이랑|이나|이란|에는|"
+    r"은|는|이|가|을|를|의|과|와|에|도|만|로)$"
+)
+_GENERIC = frozenset("알려줘 설명해 주세요 무엇 문서 관련 코드 어떤 확인 기록 경우 발생 조건 방법 알려주세요".split())
+
+
+def alarms(text: str) -> set[str]:
+    return {item.upper().replace("-", "").replace("_", "") for item in ALARM.findall(text)}
+
+
+def exact_terms(query: str) -> tuple[str, ...]:
+    values = list(ALARM.findall(query))
+    for token in _QUALIFIED.findall(query):
+        if any(c.isdigit() for c in token):
+            values.append(token)
+        elif "." in token:
+            values.extend(part for part in token.split(".") if re.search(r"[a-z][A-Z]", part))
+    for word in _WORD.findall(_QUALIFIED.sub(" ", query)):
+        if len(word) < 3 or not word.isascii() or not word[0].isalpha():
+            continue
+        if (re.search(r"[a-z0-9][A-Z]", word) or "_" in word or
+                (word[0].isupper() and any(c.isdigit() for c in word))):
+            values.append(word)
+    return tuple(dict.fromkeys(values))[:8]
+
+
+def exact_hit(terms: Sequence[str], text: str) -> bool:
+    """Chroma $contains is a candidate generator, not a boundary check."""
+    for term in terms:
+        if ALARM.fullmatch(term):
+            if alarms(term) & alarms(text):
+                return True
+        elif re.search(r"(?<![A-Za-z0-9_])" + re.escape(term) + r"(?![A-Za-z0-9_])", text):
+            return True
+    return False
+
+
+def words(text: str) -> set[str]:
+    result = set()
+    for word in _WORD.findall(text.casefold()):
+        result.add(word)
+        if not word.isascii():
+            stem = _PARTICLE.sub("", word)
+            if len(stem) >= 2:
+                result.add(stem)
+    return result
+
+
+def expand_aliases(query: str, aliases: Aliases) -> str:
+    """One-way, one-hop expansion from operator-approved tokens only."""
+    if not aliases:
+        return query
+    original = words(query)
+    additions = dict.fromkeys(value for key, values in aliases if key in original for value in values)
+    return " ".join([query, *list(additions)[:32]])
+
+
+def query_terms(query: str) -> set[str]:
+    return {w for w in words(query) if len(w) >= 2 and w not in _GENERIC}
+
+
+def fts_terms(query: str) -> list[str]:
+    """Emit bounded literal terms, never user-supplied MATCH syntax."""
+    tokens = [value.casefold().replace("-", "") for value in ALARM.findall(query)]
+    if tokens:
+        # Avoid a flood of generic "alarm" or "check" hits displacing the ID.
+        return list(dict.fromkeys(tokens))[:96]
+    for identifier in _QUALIFIED.findall(query):
+        tokens.append(identifier.replace("-", "").replace(".", "").casefold())
+        if "." in identifier:
+            tokens.extend(part.casefold() for part in identifier.split(".") if len(part) >= 3)
+    stems = {}
+    for token in _WORD.findall(_QUALIFIED.sub(" ", query).casefold()):
+        if len(token) < 2 and not token.isascii():
+            continue
+        tokens.append(token)
+        if not token.isascii():
+            stem = _PARTICLE.sub("", token)
+            if len(stem) >= 2:
+                tokens.append(stem)
+                if stem not in _GENERIC:
+                    stems[stem] = None
+    # Older indexes contain inflected words. Probe common particles as whole
+    # tokens instead of using an unrestricted prefix (센서 vs 센서함).
+    primary = list(dict.fromkeys(tokens))
+    for stem in list(stems)[:6]:
+        primary.extend(stem + suffix for suffix in ("은", "는", "이", "가", "을", "를", "의", "에", "에서", "으로"))
+    return list(dict.fromkeys(primary))[:96]

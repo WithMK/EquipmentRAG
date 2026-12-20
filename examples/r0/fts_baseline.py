@@ -1,5 +1,6 @@
 """Reproduce the synthetic FTS-only audit with disposable SQLite and state."""
 
+import argparse
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -49,7 +50,7 @@ class _FtsOnly:
         return tuple(_source_from_lexical(row) for row in results[:top_k])
 
 
-def run():
+def run(*, equipment_terms=False):
     root = Path(__file__).resolve().parent
     config = load_config(root / "config/hybrid.yaml")
     with TemporaryDirectory(prefix="equipment-r0-") as temp:
@@ -59,7 +60,7 @@ def run():
             chromadb=replace(config.chromadb, path=Path(temp) / "chroma"),
             search=replace(config.search, lexical_path=db),
         )
-        store = SQLiteFtsStore(db)
+        store = SQLiteFtsStore(db, equipment_terms=equipment_terms)
         try:
             for indexer in (IncrementalSourceIndexer, IncrementalDocumentIndexer):
                 indexer(
@@ -78,4 +79,8 @@ def run():
 
 
 if __name__ == "__main__":
-    print(json.dumps({"channel": "fts_only", "results": run()}, indent=2))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--equipment-terms", action="store_true", help="Use R3 lexical rules")
+    args = parser.parse_args()
+    print(json.dumps({"channel": "fts_only", "equipment_terms": args.equipment_terms,
+                      "results": run(equipment_terms=args.equipment_terms)}, indent=2))

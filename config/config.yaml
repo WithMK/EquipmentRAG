@@ -65,6 +65,8 @@ search:
   lexical_backend: sqlite_fts5
   lexical_path: ./data/lexical/equipment_fts.db
   rrf_k: 60
+  # Optional site vocabulary, e.g. {VAC: [진공, vacuum], 원점: [home]}
+  term_aliases: {}
   reranker_model_path: null
   reranker_weight: 0.5
   reranker_device: null

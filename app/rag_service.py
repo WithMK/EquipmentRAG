@@ -17,6 +17,9 @@ from app.embedding.embedding_service import LocalEmbeddingService
 from app.llm.base import ChatMessage, LlmClient, LlmError, LlmResponse, LlmUsage
 from app.llm.factory import create_llm_client
 from app.models.document_models import DocumentChunkMetadata
+from app.retrieval.terms import (
+    alarms, exact_hit, exact_terms as _exact_terms, expand_aliases, query_terms, words,
+)
 from app.retrieval.document_retriever import (
     DocumentRetrievalError,
     DocumentRetriever,
@@ -361,8 +364,10 @@ class RagService:
                 finish_reason="no_context",
             )
 
-        select = supporting_hits if self._config.read_access else alarm_hits
-        sources = select(normalized_question, sources)
+        if self._config.read_access:
+            sources = supporting_hits(expand_aliases(normalized_question, self._config.search.term_aliases), sources)
+        else:
+            sources = alarm_hits(normalized_question, sources)
         if not sources or all(
             (source.semantic_score if source.semantic_score is not None else source.score) <= 0
             and not source.exact_score and not source.lexical_score
@@ -457,7 +462,6 @@ class RagService:
                 sources = self._persistent_hybrid_sources(
                     normalized_query,
                     sources,
-                    limit=limit,
                     candidate_limit=candidate_limit,
                     filters=filters,
                 )
@@ -465,13 +469,12 @@ class RagService:
                 sources = _rerank_sources(
                     normalized_query,
                     sources,
-                    limit=limit,
                     hybrid=self._config.search.mode == "hybrid",
+                    lexical_query=expand_aliases(normalized_query, self._config.search.term_aliases),
                     semantic_weight=self._config.search.semantic_weight,
                     lexical_weight=self._config.search.lexical_weight,
                     reranker=self._reranker,
                     reranker_weight=self._config.search.reranker_weight,
-                    mixed=self._source_type == "all",
                 )
         except (
             SearchError,
@@ -490,23 +493,25 @@ class RagService:
                 for s in sources if in_scope(s, filters, self._source_type)
             )
             if not _for_answer:
-                sources = supporting_hits(normalized_query, sources)
-                if context_issue(sources):
-                    return ()
-        return sources
+                sources = supporting_hits(expand_aliases(normalized_query, self._config.search.term_aliases), sources)
+        selected = _select_sources(normalized_query, sources, limit, mixed=self._source_type == "all")
+        if self._config.read_access and not _for_answer:
+            if context_issue(selected) or not alarm_hits(normalized_query, selected):
+                return ()
+        return selected
 
     def _persistent_hybrid_sources(
         self,
         query: str,
         semantic_sources: Sequence[RagSource],
         *,
-        limit: int,
         candidate_limit: int,
         filters: CodeSearchFilters | DocumentSearchFilters | UnifiedSearchFilters | None,
     ) -> tuple[RagSource, ...]:
         if self._lexical_store is None:
             raise RagError("SQLite FTS5 lexical search is not configured")
-        lexical_sources = self._search_lexical(query, candidate_limit, filters)
+        lexical_query = expand_aliases(query, self._config.search.term_aliases)
+        lexical_sources = self._search_lexical(lexical_query, candidate_limit, filters)
         exact_sources = self._search_exact(query, candidate_limit, filters)
         fused = _rrf_fuse(
             semantic_sources,
@@ -515,7 +520,6 @@ class RagService:
             semantic_weight=self._config.search.semantic_weight,
             lexical_weight=self._config.search.lexical_weight,
             rrf_k=self._config.search.rrf_k,
-            mixed=self._source_type == "all",
         )
         if self._reranker is not None and fused:
             fused = _rerank_fused(
@@ -523,9 +527,8 @@ class RagService:
                 fused,
                 self._reranker,
                 self._config.search.reranker_weight,
-                mixed=self._source_type == "all",
             )
-        return fused[:limit]
+        return fused
 
     def _search_lexical(
         self,
@@ -602,7 +605,8 @@ class RagService:
                 if callable(method)
                 else []
             )
-        return tuple(self._to_source(match) for match in matches)
+        candidates = (self._to_source(match) for match in matches)
+        return tuple(source for source in candidates if exact_hit(terms, source.code))
 
     def _retrieve_all(
         self,
@@ -635,7 +639,8 @@ class RagService:
             top_k=limit,
             filters=unified_filters.document,
         )
-        return _merge_unified_sources(code_matches, document_matches, limit)
+        # Keep both collections through fusion, including tied semantic scores.
+        return _merge_unified_sources(code_matches, document_matches, 2 * limit)
 
     def _to_source(
         self, match: CodeSearchResult | DocumentSearchResult
@@ -838,13 +843,14 @@ def _rrf_fuse(
     semantic_weight: float,
     lexical_weight: float,
     rrf_k: int,
-    mixed: bool,
 ) -> tuple[RagSource, ...]:
-    by_id: dict[str, RagSource] = {}
-    scores: dict[str, float] = {}
-    semantic_scores: dict[str, float] = {}
-    exact_scores: dict[str, float] = {}
-    lexical_scores: dict[str, float] = {}
+    # Record IDs and retrieval ranks are collection-local. A document at rank
+    # one must not pay a penalty for every code hit preceding it in the list.
+    by_id: dict[tuple[str, str], RagSource] = {}
+    scores: dict[tuple[str, str], float] = {}
+    semantic_scores = {}
+    exact_scores = {}
+    lexical_scores = {}
     lists = (
         (semantic, semantic_weight, semantic_scores),
         (exact, 1.0, exact_scores),
@@ -853,40 +859,21 @@ def _rrf_fuse(
     for sources, weight, channel_scores in lists:
         if weight <= 0:
             continue
-        seen: set[str] = set()
-        for rank, source in enumerate(sources, 1):
-            if source.record_id in seen:
+        ranks = {"code": 0, "document": 0}
+        for source in sources:
+            key = (source.source_type, source.record_id)
+            if key in channel_scores:
                 continue
-            seen.add(source.record_id)
-            by_id.setdefault(source.record_id, source)
-            channel_scores[source.record_id] = source.score
-            scores[source.record_id] = scores.get(source.record_id, 0.0) + (
-                weight / (rrf_k + rank)
-            )
-    ordered = sorted(by_id.values(), key=lambda item: scores[item.record_id], reverse=True)
-    output: list[RagSource] = []
-    code_rank = 0
-    document_rank = 0
-    for rank, source in enumerate(ordered, 1):
-        if mixed and source.source_type == "document":
-            document_rank += 1
-            source_id = f"D{document_rank}"
-        elif mixed:
-            code_rank += 1
-            source_id = f"C{code_rank}"
-        else:
-            source_id = f"S{rank}"
-        output.append(
-            replace(
-                source,
-                source_id=source_id,
-                score=scores[source.record_id],
-                semantic_score=semantic_scores.get(source.record_id),
-                exact_score=exact_scores.get(source.record_id),
-                lexical_score=lexical_scores.get(source.record_id),
-            )
-        )
-    return tuple(output)
+            ranks[source.source_type] += 1
+            by_id.setdefault(key, source)
+            channel_scores[key] = source.score
+            scores[key] = scores.get(key, 0.0) + weight / (rrf_k + ranks[source.source_type])
+    ordered = sorted(by_id, key=scores.__getitem__, reverse=True)
+    return tuple(
+        replace(by_id[key], score=scores[key], semantic_score=semantic_scores.get(key),
+                exact_score=exact_scores.get(key), lexical_score=lexical_scores.get(key))
+        for key in ordered
+    )
 
 
 def _rerank_fused(
@@ -894,8 +881,6 @@ def _rerank_fused(
     sources: Sequence[RagSource],
     reranker: RerankerProvider,
     reranker_weight: float,
-    *,
-    mixed: bool,
 ) -> tuple[RagSource, ...]:
     raw = reranker.score(query, [_reranker_document(source) for source in sources])
     if len(raw) != len(sources):
@@ -907,62 +892,75 @@ def _rerank_fused(
         key=lambda item: (1.0 - reranker_weight) * item[1] + reranker_weight * item[2],
         reverse=True,
     )
-    output: list[RagSource] = []
-    code_rank = 0
-    document_rank = 0
-    for rank, (source, base_score, reranker_score) in enumerate(ranked, 1):
-        final_score = (1.0 - reranker_weight) * base_score + reranker_weight * reranker_score
-        if mixed and source.source_type == "document":
-            document_rank += 1
-            source_id = f"D{document_rank}"
-        elif mixed:
-            code_rank += 1
-            source_id = f"C{code_rank}"
-        else:
-            source_id = f"S{rank}"
-        output.append(
-            replace(
-                source,
-                source_id=source_id,
-                score=final_score,
-                reranker_score=reranker_score,
-            )
-        )
-    return tuple(output)
-
-
-def _exact_terms(query: str) -> tuple[str, ...]:
-    patterns = (
-        r"\b[A-Za-z]+[-.][A-Za-z0-9_.-]*\d[A-Za-z0-9_.-]*\b",
-        r"\b[A-Z][A-Z0-9_]*\d[A-Z0-9_]*\b",
-        r"\b(?:[A-Z][a-z0-9]+){2,}[A-Za-z0-9]*\b",
+    return tuple(
+        replace(source, score=(1.0 - reranker_weight) * base_score + reranker_weight * reranker_score,
+                reranker_score=reranker_score)
+        for source, base_score, reranker_score in ranked
     )
-    values: list[str] = []
-    for pattern in patterns:
-        for value in re.findall(pattern, query):
-            cleaned = value.strip(".,:;()[]{}")
-            if len(cleaned) >= 3 and cleaned not in values:
-                values.append(cleaned)
-    return tuple(values[:8])
+
+
+def _select_sources(
+    query: str, sources: Sequence[RagSource], limit: int, *, mixed: bool,
+) -> tuple[RagSource, ...]:
+    """Prefer the requested alarm and reserve a slot for a supported second type."""
+    ranked = list(sources)
+    requested = alarms(query)
+    if requested:
+        # A longer code (E-0240) is never evidence for E-024. Keep generic
+        # context after actual hits only for the unrestricted search view.
+        coverage, extra, generic = [], [], []
+        remaining = requested.copy()
+        for source in ranked:
+            found = alarms(source.code)
+            if remaining & found:
+                coverage.append(source)
+                remaining.difference_update(found)
+            elif requested & found:
+                extra.append(source)
+            elif not found:
+                generic.append(source)
+        ranked = coverage + extra + generic
+    selected = ranked[:limit]
+    if mixed and limit >= 2 and len(selected) == limit and len({s.source_type for s in selected}) == 1:
+        needed = requested.difference(*(alarms(s.code) for s in selected[:-1])) if requested else set()
+        for candidate in ranked[limit:]:
+            if candidate.source_type == selected[0].source_type:
+                continue
+            if requested:
+                # Never lose the sole evidence for one of several requested alarms.
+                found = alarms(candidate.code)
+                supported = bool(requested & found) and needed <= found
+            else:
+                supported = candidate.exact_score is not None or bool(candidate.lexical_score)
+            if supported:
+                selected[-1] = candidate
+                break
+    # Reassign labels only after all filters and selection, preserving citation order.
+    counts = {"C": 0, "D": 0, "S": 0}
+    result = []
+    for source in selected:
+        prefix = ("C" if source.source_type == "code" else "D") if mixed else "S"
+        counts[prefix] += 1
+        result.append(replace(source, source_id=f"{prefix}{counts[prefix]}"))
+    return tuple(result)
 
 
 def _rerank_sources(
     query: str,
     sources: Sequence[RagSource],
     *,
-    limit: int,
+    lexical_query: str,
     hybrid: bool,
     semantic_weight: float,
     lexical_weight: float,
     reranker: RerankerProvider | None,
     reranker_weight: float,
-    mixed: bool,
 ) -> tuple[RagSource, ...]:
     if not sources:
         return ()
     semantic_rank_scores = [1.0 / rank for rank in range(1, len(sources) + 1)]
     lexical_scores = (
-        [_lexical_score(query, source) for source in sources]
+        [_lexical_score(lexical_query, source) for source in sources]
         if hybrid
         else [0.0] * len(sources)
     )
@@ -1002,35 +1000,16 @@ def _rerank_sources(
         zip(sources, final_scores, normalized_lexical, normalized_reranker),
         key=lambda item: item[1],
         reverse=True,
-    )[:limit]
-    output: list[RagSource] = []
-    code_rank = 0
-    document_rank = 0
-    for index, (source, final, lexical, reranked) in enumerate(ranked, start=1):
-        if mixed:
-            if source.source_type == "document":
-                document_rank += 1
-                source_id = f"D{document_rank}"
-            else:
-                code_rank += 1
-                source_id = f"C{code_rank}"
-        else:
-            source_id = f"S{index}"
-        output.append(
-            replace(
-                source,
-                source_id=source_id,
-                score=final,
-                semantic_score=source.score,
-                lexical_score=lexical if hybrid else None,
-                reranker_score=reranked,
-            )
-        )
-    return tuple(output)
+    )
+    return tuple(
+        replace(source, score=final, semantic_score=source.score,
+                lexical_score=lexical if hybrid else None, reranker_score=reranked)
+        for source, final, lexical, reranked in ranked
+    )
 
 
 def _lexical_score(query: str, source: RagSource) -> float:
-    query_tokens = set(_tokenize(query))
+    query_tokens = set(_tokenize(query)) | query_terms(query)
     if not query_tokens:
         return 0.0
     metadata = " ".join(
@@ -1046,8 +1025,8 @@ def _lexical_score(query: str, source: RagSource) -> float:
             source.cell_range,
         )
     )
-    metadata_tokens = set(_tokenize(metadata))
-    content_tokens = set(_tokenize(source.code))
+    metadata_tokens = set(_tokenize(metadata)) | words(metadata)
+    content_tokens = set(_tokenize(source.code)) | words(source.code)
     all_tokens = metadata_tokens | content_tokens
     matched = len(query_tokens & all_tokens) / len(query_tokens)
     metadata_match = len(query_tokens & metadata_tokens) / len(query_tokens)
