@@ -48,3 +48,5 @@ dist/
 /examples/r0/state/
 /examples/r0/models/
 /examples/r0/results/
+/data/generations/
+/examples/r0/generations/

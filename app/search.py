@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
+from app.index_guard import check_read
 from app.config import AppConfig, ConfigError, load_config
 from app.embedding.embedding_service import EmbeddingError, LocalEmbeddingService
 from app.vectorstore.chroma_store import (
@@ -117,6 +118,7 @@ class SemanticCodeSearch:
         top_k: int | None = None,
         filters: CodeSearchFilters | None = None,
     ) -> list[CodeSearchResult]:
+        check_read(self._config, "code", SearchError)
         if not isinstance(query, str) or not query.strip():
             raise SearchError("query must be a non-empty string")
         limit = self._config.search.top_k if top_k is None else top_k
@@ -148,6 +150,7 @@ class SemanticCodeSearch:
         top_k: int,
         filters: CodeSearchFilters | None = None,
     ) -> list[CodeSearchResult]:
+        check_read(self._config, "code", SearchError)
         if not isinstance(query, str) or not query.strip():
             raise SearchError("query must be a non-empty string")
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:

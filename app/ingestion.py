@@ -225,6 +225,8 @@ class IngestionStore:
 
 class IngestionWorker:
     def __init__(self, config, root, *, indexer=None, request_lock=None):
+        if config.generation_root:
+            raise IngestionError("Managed uploads require a separate writable index")
         self.store = IngestionStore(root)
         self.config = config
         # An existing journal must never report ready against another index/model.

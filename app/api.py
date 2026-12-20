@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from app import __version__
 from app.config import AppConfig, ConfigError, load_config
+from app.index_guard import check_read
 from app.llm.base import ChatMessage
 from app.rag_service import RagAnswer, RagError, RagService, RagSource, UnifiedSearchFilters
 from app.retrieval.document_retriever import DocumentSearchFilters
@@ -102,6 +103,8 @@ class ApiApplication:
         self.ingestion = None
         self.ingestion_key = ingestion_key
         if ingestion_root is not None:
+            if config.generation_root:
+                raise ApiRequestError("Published generations cannot accept uploads")
             if len(ingestion_key) < 24:
                 raise ApiRequestError('EQUIPMENT_RAG_INGESTION_KEY must contain at least 24 characters')
             if not config.document or not config.document.enabled:
@@ -117,6 +120,8 @@ class ApiApplication:
             raise ApiRequestError('Ingestion authentication required', status=401)
 
     def _check_index_consistency(self, source_type, filters):
+        for kind in ("code", "document") if source_type == "all" else (source_type,):
+            check_read(self._config, kind, lambda message: ApiRequestError(message, status=503))
         if self.ingestion is not None and source_type != 'code':
             document_filters = filters.document if isinstance(filters, UnifiedSearchFilters) else filters
             if self.ingestion.store.search_blocked(document_filters):

@@ -109,6 +109,18 @@ class AppConfig:
     logging: LoggingConfig
     document: DocumentConfig | None = None
     visual: VisualDocumentConfig | None = None
+    generation_root: Path | None = None
+    generation_id: str | None = None
+    generation_sources: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.generation_id:
+            directory = self.generation_root / self.generation_id
+            if self.chromadb.path != directory / "chroma" or (
+                self.search.lexical_backend == "sqlite_fts5"
+                and self.search.lexical_path != directory / "lexical.db"
+            ):
+                raise ConfigError("Cannot override a published generation's storage paths")
 
     def safe_summary(self) -> dict[str, Any]:
         """Return a JSON-compatible summary without credential fields."""
@@ -230,7 +242,9 @@ def _resolve_path(raw_path: str, project_root: Path) -> Path:
     return expanded.resolve(strict=False)
 
 
-def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
+def load_config(
+    config_path: str | Path = "config/config.yaml", *, resolve_generation: bool = True
+) -> AppConfig:
     """Load and validate a YAML configuration file.
 
     Relative values in the YAML file are resolved from the project root, which
@@ -316,7 +330,9 @@ def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
     if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
         raise ConfigError("'logging.level' is invalid")
 
-    return AppConfig(
+    root = _optional_string(parsed, "generation_root", "config")
+    config = AppConfig(
+        generation_root=_resolve_path(root, project_root) if root else None,
         project_root=project_root,
         equipment=EquipmentConfig(name=_required_string(equipment, "name", "equipment")),
         source=SourceConfig(
@@ -358,6 +374,11 @@ def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
         document=document_config,
         visual=_build_visual_config(visual_data, project_root),
     )
+    if config.generation_root and resolve_generation:
+        from app.generations import active_config
+
+        return active_config(config)
+    return config
 
 
 def _build_search_config(

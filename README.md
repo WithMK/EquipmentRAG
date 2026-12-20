@@ -7,6 +7,14 @@ Windows 폐쇄망에서 C# 설비 제어 Source와 기술 문서를 색인하고
 접수해 기존 문서 검색 인덱스에 반영합니다. `--ingestion-root`와 별도 인증 키로 활성화합니다.
 기존 오프라인 배포 Bundle 문서는 rc.2 기준이며 새 코드가 포함된 Bundle은 별도 생성해야 합니다.
 
+## Phase R1 · 색인 무결성과 복구
+
+[전환·복구 절차](docs/INDEX_INTEGRITY.md)를 먼저 확인하세요. 기존 폴더 색인은
+문서 ID 충돌과 미완료 쓰기를 차단합니다. 한글 디코더가 변경돼 기존 문서 색인은
+첫 실행에 전체 재색인 대상이 됩니다. 중지된 색인은 `python -m app check-index`로
+점검합니다. 전용 설정의 `generation_root`를 사용하면 새 세대를 별도로 검증하고
+전환하거나 직전 세대로 복귀할 수 있습니다. 관리형 업로드는 별도 저장소로 운용합니다.
+
 ## Phase R0 · 검색 품질 기준선
 
 [분석 결과와 R0~R4 설계](docs/DOCUMENT_RAG_PLAN.md) · [R0 실행과 현장 평가](docs/EVALUATION.md#phase-r0) · [Office 검수 범위](docs/OFFICE_DOCUMENT_RAG_PLAN.md)
@@ -19,9 +27,6 @@ Windows 폐쇄망에서 C# 설비 제어 Source와 기술 문서를 색인하고
 python -m app baseline --config examples/r0/config/hybrid.yaml --dataset examples/r0/cases.jsonl
 python -m examples.r0.fts_baseline
 ```
-
-R0의 충돌 검사는 별도 진단 명령입니다. 기존 index 명령은 충돌 문서를 자동으로
-차단하지 않으므로 진단에서 충돌이 확인되면 공유 색인 갱신을 중지합니다.
 
 ## 현재 범위
 
