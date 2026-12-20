@@ -93,6 +93,22 @@ read_access:
                                    "conversation": []}, self.doc)
         self.llm.chat.assert_not_called()
 
+    def test_readiness_obeys_scope_and_does_not_return_evidence(self):
+        request = {"source_type": "document", "query": "E-024"}
+        self.denied("/v1/ready", request, "", 401)
+        self.denied("/v1/ready", dict(request, check_answer=True), self.mixed)
+        self.denied("/v1/ready", dict(request, filters={"document": {"project": "other"}}), self.doc)
+        status, body = self.app.dispatch("POST", "/v1/ready", request, self.doc)
+        self.assertEqual(status, 200)
+        self.assertNotIn("E-024", str(body))
+        self.assertNotIn("lab", str(body))
+        self.llm.chat.assert_not_called()
+        self.llm.chat.return_value = LlmResponse("500ms [S1]", "test", "stop")
+        self.assertEqual(self.app.dispatch("POST", "/v1/ready", dict(request, check_answer=True), self.doc)[0], 200)
+        self.denied("/v1/cancel", {"request_id": "a"*32}, "", 401)
+        with self.app._work.admit("LAB_DOC", "a"*32, False):
+            self.denied("/v1/cancel", {"request_id": "a"*32}, self.mixed, 404)
+
     def test_override_and_history(self):
         for key, value in (("equipment", "other"), ("project", "other"), ("is_latest", None),
                            ("is_latest", 1), ("is_latest", False), ("document_status", "obsolete")):

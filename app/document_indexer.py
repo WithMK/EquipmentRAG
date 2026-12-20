@@ -15,6 +15,7 @@ from typing import Protocol
 from app.chunkers.document_chunker import DocumentChunker
 from app.index_guard import check_write, publishing, verify_skipped
 from app.config import AppConfig, ChromaConfig, DocumentConfig, load_config
+from app.embedding.batches import embed_batches
 from app.embedding.embedding_service import EmbeddingError, LocalEmbeddingService
 from app.indexer import IndexReport
 from app.models.document_models import (
@@ -323,8 +324,9 @@ class IncrementalDocumentIndexer:
         if not flattened:
             return records
         try:
-            vectors = self._embedding.embed_documents(
-                [chunk.content for _, _, _, chunk in flattened]
+            vectors = embed_batches(
+                self._embedding, (chunk.content for _, _, _, chunk in flattened),
+                self._config.embedding.batch_size,
             )
         except EmbeddingError as exc:
             raise DocumentIndexerError("Unable to embed document chunks") from exc

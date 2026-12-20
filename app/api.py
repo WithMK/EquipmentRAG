@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import ipaddress
 import json
 import os
@@ -18,7 +19,10 @@ from urllib.parse import urlsplit
 from app import __version__
 from app.access import AccessDenied, Readers, constrain, in_scope
 from app.config import AppConfig, ConfigError, load_config
+from app.evidence import supporting_hits
+from app.retrieval.terms import expand_aliases
 from app.index_guard import check_read
+from app.operations import ApiRequestError, PublicationLock, WorkPool
 from app.llm.base import ChatMessage
 from app.rag_service import RagAnswer, RagError, RagService, RagSource, UnifiedSearchFilters
 from app.retrieval.document_retriever import DocumentSearchFilters
@@ -47,14 +51,6 @@ _CONTENT_SECURITY_POLICY = (
     "frame-ancestors 'none'; "
     "form-action 'self'"
 )
-
-
-class ApiRequestError(ValueError):
-    """A safe client-facing API request error."""
-
-    def __init__(self, message: str, *, status: int = HTTPStatus.BAD_REQUEST) -> None:
-        super().__init__(message)
-        self.status = int(status)
 
 
 class RetrievalService(Protocol):
@@ -101,7 +97,8 @@ class ApiApplication:
         )
         self._services: dict[str, RetrievalService] = {}
         self._service_lock = threading.Lock()
-        self._request_lock = threading.Lock()
+        self._request_lock = PublicationLock()
+        self._work = WorkPool()
         self.ingestion = None
         self.ingestion_key = ingestion_key
         if ingestion_root is not None:
@@ -135,6 +132,7 @@ class ApiApplication:
         path: str,
         payload: Mapping[str, Any] | None = None,
         authorization: str = "",
+        request_id: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
         route = urlsplit(path).path.rstrip("/") or "/"
         if route.startswith('/v1/ingestion/'):
@@ -180,7 +178,7 @@ class ApiApplication:
                 "read_auth": bool(self._config.read_access),
                 **({} if self._config.read_access else {"equipment": self._config.equipment.name}),
             }
-        if route not in {"/v1/retrieve", "/v1/answer", "/v1/scope"}:
+        if route not in {"/v1/retrieve", "/v1/answer", "/v1/scope", "/v1/cancel", "/v1/ready"}:
             raise ApiRequestError("endpoint not found", status=HTTPStatus.NOT_FOUND)
         if method != "POST":
             raise ApiRequestError(
@@ -209,6 +207,19 @@ class ApiApplication:
                 raise ApiRequestError("No approved reader scope", status=403)
             _reject_unknown_keys(payload, set())
             return HTTPStatus.OK, {"scope": scope}
+        owner = grant.token_env if grant else None
+        if route == "/v1/cancel":
+            _reject_unknown_keys(payload, {"request_id"})
+            self._work.cancel(owner, payload.get("request_id"))
+            return HTTPStatus.ACCEPTED, {"status": "cancelling"}
+        probe = route == "/v1/ready"
+        if probe:
+            _reject_unknown_keys(payload, {"source_type", "query", "filters", "check_answer"})
+            check_answer = _boolean(payload.get("check_answer", False), "check_answer")
+            query = _required_string(payload.get("query"), "query")
+            route = "/v1/answer" if check_answer else "/v1/retrieve"
+            payload = {"question" if check_answer else "query": query, "filters": payload.get("filters")}
+            top_k = 5
         requested = payload.get("filters")
         if grant:
             if "conversation" in payload or "retrieval_query" in payload:
@@ -219,26 +230,79 @@ class ApiApplication:
                 raise ApiRequestError("Outside approved read scope", status=403) from exc
         filters = build_json_filters(requested, source_type, self._config)
 
-        def response(data, sources):
+        answering = route == "/v1/answer"
+        with self._work.admit(owner, request_id, answering) as ticket:
+            try:
+                data, sources = self._execute(
+                    payload, source_type, filters, top_k, include_content, answering, ticket, probe
+                )
+            except (RagError, ApiRequestError) as exc:
+                if not probe or (isinstance(exc, ApiRequestError) and exc.status != 503):
+                    raise
+                return self._readiness("retrieval_failed", answering)
+            if grant and any(not in_scope(s, filters, source_type) for s in sources):
+                raise ApiRequestError("Outside approved read scope", status=403)
+            if probe:
+                expected = {"code", "document"} if source_type == "all" else {source_type}
+                relevant = supporting_hits(expand_aliases(query, self._config.search.term_aliases), sources)
+                if not expected <= {s.source_type for s in relevant}:
+                    return self._readiness("missing_evidence", answering)
+                if answering and data.get("finish_reason") not in ("stop", "eos"):
+                    return self._readiness("answer_held", answering)
+                return self._readiness("ready", answering)
             if grant:
-                if any(not in_scope(source, filters, source_type) for source in sources):
-                    raise ApiRequestError("Outside approved read scope", status=403)
                 data["scope"] = scope
                 for item in data["sources"]:
                     item.pop("file_path", None)
             return HTTPStatus.OK, data
 
-        if route == "/v1/retrieve":
+    @staticmethod
+    def _readiness(reason, answering):
+        ready = reason == "ready"
+        return (200 if ready else 503), {
+            "status": "ready" if ready else "not_ready", "reason": reason,
+            "check": "answer" if answering else "retrieve", "release_version": __version__,
+        }
+
+    def _probe_storage(self):
+        config = self._config
+        if not (config.chromadb.path / "chroma.sqlite3").is_file() or (
+            config.search.mode == "hybrid" and config.search.lexical_backend == "sqlite_fts5"
+            and not config.search.lexical_path.is_file()
+        ):
+            raise ApiRequestError("Missing index storage", status=503)
+        if config.generation_id:
+            try:
+                pointer = json.loads((config.generation_root / "active.json").read_text(encoding="utf-8"))
+                if not isinstance(pointer, dict) or pointer.get("current") != config.generation_id:
+                    raise ValueError
+            except (OSError, ValueError) as exc:
+                raise ApiRequestError("Generation changed", status=503) from exc
+
+    def _execute(self, payload, source_type, filters, top_k, include_content, answering, ticket, probe):
+        publication = self._request_lock
+        epoch = None
+
+        @contextmanager
+        def read_window():
+            nonlocal epoch
+            with ticket.acquire(publication.lock):
+                self._check_index_consistency(source_type, filters)
+                if probe:
+                    self._probe_storage()
+                epoch = publication.epoch
+                yield
+
+        if not answering:
             _reject_unknown_keys(
                 payload,
                 {"query", "source_type", "top_k", "filters", "include_content"},
             )
             query = _required_string(payload.get("query"), "query")
-            service = self._service(source_type)
-            with self._request_lock:
-                self._check_index_consistency(source_type, filters)
+            with read_window():
+                service = self._service(source_type)
                 sources = service.retrieve(query, top_k=top_k, filters=filters)
-            return response({
+            return {
                 "query": query,
                 "source_type": source_type,
                 "result_count": len(sources),
@@ -246,7 +310,7 @@ class ApiApplication:
                     source.to_dict(include_code=include_content)
                     for source in sources
                 ],
-            }, sources)
+            }, sources
 
         _reject_unknown_keys(
             payload,
@@ -272,19 +336,23 @@ class ApiApplication:
         if not 0 <= temperature <= 2:
             raise ApiRequestError("temperature must be between 0 and 2")
         max_tokens = _optional_positive_int(payload.get("max_tokens"), "max_tokens")
-        service = self._service(source_type)
-        with self._request_lock:
-            self._check_index_consistency(source_type, filters)
-            answer = service.ask(
-                question,
-                top_k=top_k,
-                filters=filters,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                conversation=conversation,
-                retrieval_query=retrieval_query,
-            )
-        return response(answer.to_dict(include_source_code=include_content), answer.sources)
+        options = dict(top_k=top_k, filters=filters, temperature=temperature,
+                       max_tokens=max_tokens, conversation=conversation, retrieval_query=retrieval_query)
+        with ticket.acquire(self._work.generation):
+            service = self._service(source_type)
+            if isinstance(service, RagService):
+                answer = service.ask(question, _read_window=read_window(), _checkpoint=ticket.check, **options)
+            else:
+                # Compatibility with external single-step service implementations.
+                with read_window():
+                    answer = service.ask(question, **options)
+            ticket.check()
+            if self.ingestion is not None and source_type != "code":
+                with ticket.acquire(publication.lock):
+                    self._check_index_consistency(source_type, filters)
+                    if publication.epoch != epoch:
+                        raise ApiRequestError("Index changed during generation. Retry.", status=503)
+        return answer.to_dict(include_source_code=include_content), answer.sources
 
     def _service(self, source_type: str) -> RetrievalService:
         with self._service_lock:
@@ -297,8 +365,31 @@ class ApiApplication:
 
 class EquipmentRagHttpServer(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 32
+
+    def process_request(self, request, client_address):
+        # Bound handler threads even for clients that never finish the HTTP body.
+        request.settimeout(15)
+        if not self._connections.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.0 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connections.release()
 
     def __init__(self, address: tuple[str, int], application: ApiApplication) -> None:
+        self._connections = threading.BoundedSemaphore(32)
         self.application = application
         super().__init__(address, EquipmentRagRequestHandler)
 
@@ -331,11 +422,16 @@ class EquipmentRagRequestHandler(BaseHTTPRequestHandler):
                     self._write_static(HTTPStatus.OK, content_type, body)
                     return
             payload = self._read_payload() if self.command == "POST" else None
+            # Keep adapters implementing the original dispatch signature working.
+            options = {}
+            if "X-Request-ID" in self.headers:
+                options["request_id"] = self.headers["X-Request-ID"]
             status, response = self.server.application.dispatch(
                 self.command,
                 self.path,
                 payload,
                 authorization=self.headers.get('Authorization', ''),
+                **options,
             )
         except ApiRequestError as exc:
             status, response = exc.status, {"error": str(exc)}
@@ -347,7 +443,10 @@ class EquipmentRagRequestHandler(BaseHTTPRequestHandler):
             status, response = HTTPStatus.INTERNAL_SERVER_ERROR, {
                 "error": "internal server error"
             }
-        self._write_json(int(status), response)
+        try:
+            self._write_json(int(status), response)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
 
     def _read_payload(self) -> Mapping[str, Any]:
         content_type = self.headers.get_content_type()
@@ -382,6 +481,8 @@ class EquipmentRagRequestHandler(BaseHTTPRequestHandler):
     def _write_json(self, status: int, payload: Mapping[str, Any]) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
+        if status == 429:
+            self.send_header("Retry-After", "1")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")

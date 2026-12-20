@@ -14,6 +14,7 @@ from typing import Protocol
 from app.chunkers.csharp_chunker import CSharpChunk, CSharpChunker
 from app.index_guard import check_write, publishing, verify_skipped
 from app.config import AppConfig, load_config
+from app.embedding.batches import embed_batches
 from app.embedding.embedding_service import EmbeddingError, LocalEmbeddingService
 from app.parsers.csharp_parser import (
     CSharpSourceError,
@@ -352,8 +353,9 @@ class IncrementalSourceIndexer:
             return {source.relative_path: [] for source, _ in prepared}
 
         try:
-            vectors = self._embedding.embed_documents(
-                [chunk.content for _, _, chunk in flattened]
+            vectors = embed_batches(
+                self._embedding, (chunk.content for _, _, chunk in flattened),
+                self._config.embedding.batch_size,
             )
         except EmbeddingError as exc:
             raise IndexerError("Unable to embed C# source chunks") from exc

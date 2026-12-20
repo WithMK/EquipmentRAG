@@ -28,6 +28,11 @@ jobs:
       - run: python -m unittest discover -s tests -p test_ingestion.py -v
       - name: Verify backend-limited Chroma request batching
         run: python -m unittest discover -s tests -p test_chroma_batching.py -v
+      - name: Verify request lifecycle and offline transfers
+        run: |
+          python -m unittest discover -s tests -p test_operations.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -p test_offline_install.py -v
   test:
     name: Python 3.12 tests
     runs-on: ubuntu-latest
