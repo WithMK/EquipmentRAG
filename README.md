@@ -1,5 +1,7 @@
 # EquipmentRAG
 
+[Windows 공통 실행기](docs/WINDOWS_LAUNCHER.md)로 PC별 설정과 문서·DB를 소스 밖에 두고 같은 BAT 파일로 로컬 UI와 자동 색인을 실행할 수 있습니다.
+
 Windows 폐쇄망에서 C# 설비 제어 Source와 기술 문서를 색인하고 로컬 LLM으로
 검색·분석하기 위한 RAG 시스템입니다. 현재 개발본은 `0.3.0-rc.5`입니다.
 
