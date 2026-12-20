@@ -16,6 +16,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from app import __version__
+from app.access import AccessDenied, Readers, constrain, in_scope
 from app.config import AppConfig, ConfigError, load_config
 from app.index_guard import check_read
 from app.llm.base import ChatMessage
@@ -94,6 +95,7 @@ class ApiApplication:
         ingestion_indexer=None,
     ) -> None:
         self._config = config
+        self._readers = Readers(config, ingestion_key)
         self._service_factory = service_factory or (
             lambda value, source_type: RagService(value, source_type=source_type)
         )
@@ -175,9 +177,10 @@ class ApiApplication:
                 "service": "EquipmentRAG",
                 "api_version": "v1",
                 "release_version": __version__,
-                "equipment": self._config.equipment.name,
+                "read_auth": bool(self._config.read_access),
+                **({} if self._config.read_access else {"equipment": self._config.equipment.name}),
             }
-        if route not in {"/v1/retrieve", "/v1/answer"}:
+        if route not in {"/v1/retrieve", "/v1/answer", "/v1/scope"}:
             raise ApiRequestError("endpoint not found", status=HTTPStatus.NOT_FOUND)
         if method != "POST":
             raise ApiRequestError(
@@ -190,7 +193,40 @@ class ApiApplication:
         source_type = _source_type(payload.get("source_type", "all"))
         top_k = _optional_top_k(payload.get("top_k"))
         include_content = _boolean(payload.get("include_content", False), "include_content")
-        filters = build_json_filters(payload.get("filters"), source_type, self._config)
+        try:
+            grant = self._readers.identify(authorization)
+        except AccessDenied as exc:
+            raise ApiRequestError("Reader authentication required", status=401) from exc
+        scope = None
+        if grant:
+            scope = {
+                "equipment": grant.equipment, "project": grant.project,
+                "repository": grant.repository, "software_build": grant.software_build,
+                "generation": grant.generation,
+            }
+        if route == "/v1/scope":
+            if not scope:
+                raise ApiRequestError("No approved reader scope", status=403)
+            _reject_unknown_keys(payload, set())
+            return HTTPStatus.OK, {"scope": scope}
+        requested = payload.get("filters")
+        if grant:
+            if "conversation" in payload or "retrieval_query" in payload:
+                raise ApiRequestError("Scoped API accepts single-turn evidence only", status=403)
+            try:
+                requested = constrain(grant, source_type, requested, route == "/v1/answer")
+            except AccessDenied as exc:
+                raise ApiRequestError("Outside approved read scope", status=403) from exc
+        filters = build_json_filters(requested, source_type, self._config)
+
+        def response(data, sources):
+            if grant:
+                if any(not in_scope(source, filters, source_type) for source in sources):
+                    raise ApiRequestError("Outside approved read scope", status=403)
+                data["scope"] = scope
+                for item in data["sources"]:
+                    item.pop("file_path", None)
+            return HTTPStatus.OK, data
 
         if route == "/v1/retrieve":
             _reject_unknown_keys(
@@ -202,7 +238,7 @@ class ApiApplication:
             with self._request_lock:
                 self._check_index_consistency(source_type, filters)
                 sources = service.retrieve(query, top_k=top_k, filters=filters)
-            return HTTPStatus.OK, {
+            return response({
                 "query": query,
                 "source_type": source_type,
                 "result_count": len(sources),
@@ -210,7 +246,7 @@ class ApiApplication:
                     source.to_dict(include_code=include_content)
                     for source in sources
                 ],
-            }
+            }, sources)
 
         _reject_unknown_keys(
             payload,
@@ -248,9 +284,7 @@ class ApiApplication:
                 conversation=conversation,
                 retrieval_query=retrieval_query,
             )
-        return HTTPStatus.OK, answer.to_dict(
-            include_source_code=include_content
-        )
+        return response(answer.to_dict(include_source_code=include_content), answer.sources)
 
     def _service(self, source_type: str) -> RetrievalService:
         with self._service_lock:
@@ -306,7 +340,9 @@ class EquipmentRagRequestHandler(BaseHTTPRequestHandler):
         except ApiRequestError as exc:
             status, response = exc.status, {"error": str(exc)}
         except RagError as exc:
-            status, response = HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc)}
+            status, response = HTTPStatus.UNPROCESSABLE_ENTITY, {
+                "error": "Retrieval failed" if self.server.application._config.read_access else str(exc)
+            }
         except Exception:
             status, response = HTTPStatus.INTERNAL_SERVER_ERROR, {
                 "error": "internal server error"
@@ -595,6 +631,11 @@ def serve(
     ingestion_key: str = "",
 ) -> None:
     validate_bind_address(host, allow_remote=allow_remote)
+    if not config.read_access and allow_remote:
+        try:
+            validate_bind_address(host, allow_remote=False)
+        except ApiRequestError as exc:
+            raise ApiRequestError("Remote binding requires read_access") from exc
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise ApiRequestError("port must be between 1 and 65535")
     application = ApiApplication(config, ingestion_root=ingestion_root, ingestion_key=ingestion_key)

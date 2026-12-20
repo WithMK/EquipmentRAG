@@ -1,0 +1,126 @@
+"""Deterministic release checks. A valid citation alone does not establish truth."""
+
+import re
+
+HOLDS = {
+    "insufficient_evidence": "질문과 일치하는 근거가 부족해 답변을 보류했습니다.",
+    "conflicting_values": "근거에 같은 항목의 기준값이 다르게 기록되어 답변을 보류했습니다.",
+    "revision_conflict": "현행 개정이나 적용 범위를 하나로 확인할 수 없습니다.",
+    "missing_citation": "근거 인용이 없어 답변을 보류했습니다.",
+    "invalid_citation": "현재 검색 결과에 없는 인용이 포함되어 답변을 보류했습니다.",
+    "unsupported_claim": "알람 코드, 수치 또는 조건이 인용한 원문과 일치하지 않습니다.",
+    "length": "생성이 길이 제한으로 중단됐습니다. 원문을 확인하세요.",
+    "incomplete": "생성이 정상적으로 끝나지 않았습니다. 원문을 확인하세요.",
+    "llm_unavailable": "답변 모델을 사용할 수 없습니다. 검색된 원문을 확인하세요.",
+}
+
+_ALARM = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z]{1,8}-[0-9]{1,8}|(?:E|ALM|ERR)[0-9]{3,8})(?![A-Za-z0-9_-])", re.ASCII | re.I)
+_CITATION = re.compile(r"\[([SCD][1-9][0-9]*)\]")
+_SUSPECT = re.compile(r"\[\s*(?:[A-Za-z]\s*\d|[SCD](?:\s|\]|$)|\d+\])", re.I)
+_VALUE = re.compile(
+    r"(?:(?P<before>>=|<=|==|!=|>|<|≥|≤)\s*|(?<![A-Za-z0-9_.]))"
+    r"(?P<number>[+-]?\d+(?:\.\d+)?)\s{0,4}"
+    r"(?P<unit>milliseconds?|msec|ms|µs|us|sec|rpm|mm|cm|kPa|MPa|bar|Hz|°C|℃|%|[A-Za-zµ°]+|초|분|시간|회|도)?"
+    r"\s{0,4}(?P<after>초과|미만|이상|이하)?(?![A-Za-z0-9_])"
+)
+_OPS = {"초과": ">", "이상": ">=", "미만": "<", "이하": "<=", "≥": ">=", "≤": "<="}
+
+
+def alarms(text):
+    return {item.upper().replace("-", "") for item in _ALARM.findall(text)}
+
+
+def alarm_hits(question, sources):
+    requested = alarms(question)
+    if not requested:
+        return sources
+    relevant = tuple(s for s in sources if requested & alarms(s.code))
+    if requested - set().union(*(alarms(s.code) for s in relevant)):
+        return ()
+    return relevant
+
+
+def supporting_hits(question, sources):
+    """For protected free text require a shared term, allowing Korean particles."""
+    if alarms(question):
+        return alarm_hits(question, sources)
+    terms = set()
+    for token in re.findall(r"[a-z0-9_]+|[가-힣]+", question.casefold()):
+        term = re.sub(r"(?:에서|으로|이란|에는|은|는|이|가|을|를|의|과|와|에)$", "", token)
+        if len(term) >= 2 and term not in {"알려줘", "설명해", "주세요", "무엇", "문서", "관련", "코드"}:
+            terms.add(term)
+    return tuple(s for s in sources if any(term in (s.code + " " + s.file_name).casefold()
+                                            for term in terms))
+
+
+def _values(text):
+    for match in _VALUE.finditer(_ALARM.sub("", text)):
+        op = match["before"] or match["after"]
+        yield match["number"], match["unit"], _OPS.get(op, op)
+
+
+_PARAMETER = re.compile(
+    r"(?P<key>[A-Za-z][A-Za-z0-9_]{1,50}|[가-힣]{2,30})[ \t]*(?:[:=]|은|는)[ \t]*"
+    r"(?P<value>[+-]?[0-9]+(?:\.[0-9]+)?[ \t]*(?:ms|mm|sec|bar|kPa|MPa|Hz|℃|초|분|회|%)(?:[ \t]*(?:이상|이하|초과|미만))?)"
+)
+
+
+def context_issue(sources):
+    editions = {}
+    parameters = {}
+    if len({s.equipment for s in sources if s.equipment}) > 1:
+        return "revision_conflict"
+    for source in sources:
+        for match in _PARAMETER.finditer(source.code):
+            field = match["key"].casefold()
+            value = "".join(match["value"].split())
+            if parameters.setdefault(field, value) != value:
+                return "conflicting_values"
+        if source.source_type != "document":
+            continue
+        if source.is_latest is not True or source.document_status != "active":
+            return "revision_conflict"
+        key = (source.equipment, source.document_id)
+        value = (source.project, source.revision, source.relative_path)
+        if editions.setdefault(key, value) != value:
+            return "revision_conflict"
+    return None
+
+
+def answer_issue(content, finish, sources, *, strict=False, question=""):
+    if finish == "length":
+        return "length"
+    if finish not in ("stop", "eos") or not content.strip():
+        return "incomplete"
+    by_id = {s.source_id: s.code for s in sources}
+    if (len(by_id) != len(sources) or _SUSPECT.search(_CITATION.sub("", content))
+            or re.search(r"\[\s*[SCD][^]\n]*[0-9]", _CITATION.sub("", content))):
+        return "invalid_citation"
+    ids = _CITATION.findall(content)
+    if not ids:
+        return "missing_citation"
+    if any(key not in by_id for key in ids):
+        return "invalid_citation"
+    if alarms(question) - set().union(*(alarms(by_id[key]) for key in ids)):
+        return "unsupported_claim"
+    if not _CITATION.sub("", content).strip():
+        return "missing_citation"
+    for line in content.splitlines():
+        claim = _CITATION.sub("", line).strip()
+        if not claim:
+            continue
+        refs = _CITATION.findall(line)
+        if strict and not refs:
+            return "missing_citation"
+        evidence = [by_id[key] for key in refs]
+        if alarms(claim) - set().union(*(alarms(text) for text in evidence)):
+            return "unsupported_claim"
+        # Compare the unit and boundary together, without converting values.
+        values = {entry for text in evidence for entry in _values(text)}
+        for number, unit, op in _values(claim):
+            if not (unit or op or strict):
+                continue
+            if not any(n == number and u == unit and (op == bound)
+                       for n, u, bound in values):
+                return "unsupported_claim"
+    return None

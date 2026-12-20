@@ -7,6 +7,10 @@ Windows 폐쇄망에서 C# 설비 제어 Source와 기술 문서를 색인하고
 접수해 기존 문서 검색 인덱스에 반영합니다. `--ingestion-root`와 별도 인증 키로 활성화합니다.
 기존 오프라인 배포 Bundle 문서는 rc.2 기준이며 새 코드가 포함된 Bundle은 별도 생성해야 합니다.
 
+## Phase R2 · 근거와 읽기 권한
+
+[승인 범위 설정과 보류 사유](docs/READ_ACCESS.md)를 확인하세요. R1 발행본에 설비·프로젝트·저장소·빌드별 읽기 권한을 설정할 수 있습니다. 답변은 인용, 수치와 비교 조건을 검사하며 생성 장애 시 검색된 원문을 제공합니다.
+
 ## Phase R1 · 색인 무결성과 복구
 
 [전환·복구 절차](docs/INDEX_INTEGRITY.md)를 먼저 확인하세요. 기존 폴더 색인은
@@ -652,7 +656,7 @@ Invoke-RestMethod http://127.0.0.1:8765/health
 영속 Memory와 Session 만료·삭제는 연결할 ContextManager의 책임으로 분리합니다.
 
 기본적으로 다른 PC에서 접근할 수 없는 `127.0.0.1`에만 바인딩합니다. 원격 바인딩은
-`--allow-remote` 없이는 거부되며, API 자체에는 인증이나 TLS가 없으므로 사내 Network에
+`--allow-remote`와 read_access가 필요합니다. 내장 서버는 TLS를 제공하지 않으므로 사내 Network에
 직접 노출하지 않습니다. 요청 형식과 Filter는
 [`docs/LOCAL_API.md`](docs/LOCAL_API.md)를 참고합니다.
 

@@ -18,10 +18,10 @@ python -m app serve `
 같은 주소의 `/` 경로에서는 폐쇄망 Local UI가 제공됩니다. UI 사용법은
 `docs/LOCAL_UI.md`를 참고합니다.
 
-`0.0.0.0`이나 다른 Network Interface에 바인딩하려면 `--allow-remote`를 명시해야
-합니다. API 자체에는 사용자 인증과 TLS가 없으므로 신뢰할 수 없는 Network에 직접
-노출하지 않습니다. 사내 Network 연동 시 Firewall, Reverse Proxy, TLS와 인증 정책을
-별도로 적용합니다.
+원격 주소에 바인딩하려면 `--allow-remote`와 [R2 읽기 권한](READ_ACCESS.md)을 모두 설정합니다.
+보호 모드에서는 Bearer 헤더가 필요합니다. 아래 단일 자료형 예시는 해당 권한을 가진 키로 실행하세요.
+보호 모드에서 대화 이력과 별도 검색문은 거부됩니다. 내장 HTTP에는 TLS가 없습니다.
+응답의 finish_reason은 [보류 계약](READ_ACCESS.md#보류-계약)에 따라 처리하세요.
 
 ## Health Check
 

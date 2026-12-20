@@ -1,0 +1,170 @@
+"""Exercise the API with an actual published Chroma/FTS generation, offline."""
+import os
+import shutil
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from app import generations
+from app.api import ApiApplication, ApiRequestError, serve
+from app.config import ConfigError, load_config
+from app.embedding.embedding_service import LocalEmbeddingService
+from app.evidence import answer_issue, context_issue
+from app.llm.base import LlmError, LlmResponse
+from app.rag_service import RagService, RagSource
+from test_document_indexer import FakeEmbedding
+
+
+class ReaderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = cls.enterClassContext(tempfile.TemporaryDirectory())
+        root = Path(tmp) / "lab"
+        shutil.copytree(Path(__file__).resolve().parents[1] / "examples/r0", root,
+                        ignore=shutil.ignore_patterns("models", "state", "logs", "results"))
+        for project in ("other", "lab"):
+            file = root / "docs" / (project + ".md")
+            file.write_text("E-024 hidden document", encoding="utf-8")
+            equipment = "other" if project == "lab" else "lab"
+            file.with_suffix(".md.metadata.yaml").write_text(
+                f"project: {project}\nequipment: {equipment}\nrevision: x1\ndocument_id: {project}\n",
+                encoding="utf-8")
+        path = root / "config/hybrid.yaml"
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write("\ngeneration_root: ./generations\n")
+        config = load_config(path, resolve_generation=False)
+        identity = generations.build(config, "all", embedding=FakeEmbedding())["id"]
+        generations.switch(config, identity)
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write(f"""
+read_access:
+  - token_env: LAB_DOC
+    equipment: lab
+    project: lab
+    software_build: test-1
+    generation: "{identity}"
+    allow_answer: true
+  - token_env: LAB_RETRIEVE
+    equipment: lab
+    project: lab
+    repository: code
+    software_build: test-1
+    generation: "{identity}"
+""")
+        cls.config = load_config(path)
+        cls.enterClassContext(patch.dict(os.environ, LAB_DOC="d"*32, LAB_RETRIEVE="r"*32))
+        cls.enterClassContext(patch.object(LocalEmbeddingService, "dimension", 3))
+        cls.enterClassContext(patch.object(LocalEmbeddingService, "embed_query", return_value=[0., 1., 0.]))
+
+    def setUp(self):
+        self.llm = Mock()
+        self.app = ApiApplication(self.config, service_factory=lambda cfg, kind:
+                                  RagService(cfg, source_type=kind, llm_client=self.llm))
+        self.doc = "Bearer " + "d"*32
+        self.mixed = "Bearer " + "r"*32
+        self.request = dict(query="E-024", source_type="document", include_content=True)
+
+    def denied(self, path, data, key, status=403):
+        with self.assertRaises(ApiRequestError) as exc:
+            self.app.dispatch("POST", path, data, key)
+        self.assertEqual(exc.exception.status, status)
+
+    def test_fail_closed(self):
+        with self.assertRaisesRegex(ApiRequestError, "read_access"):
+            serve(replace(self.config, read_access=()), host="0.0.0.0", allow_remote=True)
+        grant = self.config.read_access[0]
+        with self.assertRaises(ConfigError):
+            ApiApplication(replace(self.config, generation_id="b"*32))
+        with self.assertRaises(ConfigError):
+            ApiApplication(replace(self.config, read_access=(grant, grant)))
+        with self.assertRaises(ConfigError):
+            ApiApplication(self.config, ingestion_key="d"*32)
+        with patch.dict(os.environ, LAB_DOC=""):
+            with self.assertRaises(ConfigError):
+                ApiApplication(self.config)
+        self.assertNotIn("equipment", self.app.dispatch("GET", "/health")[1])
+        self.denied("/v1/scope", {}, "", 401)
+        self.denied("/v1/retrieve", self.request, "Bearer wrong", 401)
+        self.denied("/v1/retrieve", dict(self.request, source_type="all"), self.doc)
+        self.denied("/v1/answer", {"question": "test"}, self.mixed)
+        self.denied("/v1/answer", {"question": "test", "source_type": "document",
+                                   "conversation": []}, self.doc)
+        self.llm.chat.assert_not_called()
+
+    def test_override_and_history(self):
+        for key, value in (("equipment", "other"), ("project", "other"), ("is_latest", None),
+                           ("is_latest", 1), ("is_latest", False), ("document_status", "obsolete")):
+            self.denied("/v1/retrieve", dict(self.request, filters={"document": {key: value}}), self.doc)
+        self.denied("/v1/retrieve", dict(self.request, source_type="code",
+                    filters={"code": {"repository": "other"}}), self.mixed)
+        for request in (dict(self.request, filters={"document": {"revision": "r1"}}),
+                        dict(self.request, query="E-992")):
+            self.assertEqual(self.app.dispatch("POST", "/v1/retrieve", request, self.doc)[1]["sources"], [])
+
+    def test_mixed_retrieval_and_cached_reader(self):
+        scope = self.app.dispatch("POST", "/v1/scope", {}, self.mixed)[1]["scope"]
+        self.assertEqual(scope["software_build"], "test-1")
+        for kind, key in (("all", self.mixed), ("document", self.doc), ("document", self.mixed)):
+            data = self.app.dispatch("POST", "/v1/retrieve", dict(self.request, source_type=kind), key)[1]
+            self.assertEqual(data["scope"]["generation"], self.config.generation_id)
+            self.assertEqual({s["source_type"] for s in data["sources"]},
+                             {"code", "document"} if kind == "all" else {"document"})
+            self.assertNotIn("hidden", str(data))
+            self.assertNotIn("E-0240", str(data))
+            for item in data["sources"]:
+                self.assertNotIn("file_path", item)
+                self.assertEqual(item["equipment"], "lab")
+
+    def test_unrelated_query_skips_model(self):
+        for question in ("E-992", "냉각수 농도"):
+            data = self.app.dispatch("POST", "/v1/answer", dict(question=question,
+                                     source_type="document"), self.doc)[1]
+            self.assertIn(data["finish_reason"], ("insufficient_evidence", "no_context"))
+            self.assertEqual(data["sources"], [])
+        self.llm.chat.assert_not_called()
+
+    def test_answer_and_model_down(self):
+        def ask():
+            return self.app.dispatch("POST", "/v1/answer", dict(question="E-024는?",
+                                     source_type="document", include_content=True), self.doc)[1]
+        self.llm.chat.return_value = LlmResponse("기준은 500ms [S1]", "mock", "stop")
+        data = ask()
+        self.assertEqual(data["finish_reason"], "stop", data)
+        self.assertNotIn("hidden", str(self.llm.chat.call_args))
+        self.llm.chat.return_value = LlmResponse("900ms [S1]", "mock", "stop")
+        data = ask()
+        self.assertEqual(data["finish_reason"], "unsupported_claim")
+        self.assertNotIn("900ms", data["answer"])
+        self.llm.chat.side_effect = LlmError("private")
+        data = ask()
+        self.assertEqual(data["finish_reason"], "llm_unavailable")
+        self.assertTrue(data["sources"])
+        self.assertNotIn("private", str(data))
+
+
+class EvidenceTests(unittest.TestCase):
+    source = RagSource("S1", "id", 1., "a", "a", "/a", "", "", 0, 0,
+                       "E-024 지연은 500ms 이상", "document", document_status="active",
+                       revision="v1", document_id="a", is_latest=True)
+
+    def test_citations_values_and_boundaries(self):
+        for answer, reason in (("지연", "missing_citation"), ("지연 [S99]", "invalid_citation"),
+                               ("지연 [S1] [S2", "invalid_citation"),
+                               ("지연 [S1]\n추가", "missing_citation"),
+                               ("E-0240 [S1]", "unsupported_claim"),
+                               ("500psi [S1]", "unsupported_claim"),
+                               ("500ms [S1]", "unsupported_claim"),
+                               ("500초 [S1]", "unsupported_claim"),
+                               ("500ms 초과 [S1]", "unsupported_claim"),
+                               ("500ms 이상 [S1]", None)):
+            with self.subTest(answer=answer):
+                self.assertEqual(answer_issue(answer, "stop", (self.source,), strict=True), reason)
+        self.assertEqual(answer_issue("[S1]", "length", (self.source,)), "length")
+
+    def test_conflicting_context(self):
+        for change in (dict(revision="new"), dict(is_latest=False), dict(document_status="obsolete")):
+            self.assertEqual(context_issue((self.source, replace(self.source, **change))), "revision_conflict")
+        self.assertEqual(context_issue((self.source, replace(self.source, code="지연은 800ms"))),
+                         "conflicting_values")

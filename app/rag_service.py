@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Protocol
 
 from app.config import AppConfig, ConfigError, load_config
+from app.access import in_scope
+from app.evidence import HOLDS, alarm_hits, answer_issue, context_issue, supporting_hits
 from app.embedding.embedding_service import LocalEmbeddingService
 from app.llm.base import ChatMessage, LlmClient, LlmError, LlmResponse, LlmUsage
 from app.llm.factory import create_llm_client
@@ -154,6 +156,12 @@ class RagSource:
     lexical_score: float | None = None
     reranker_score: float | None = None
     exact_score: float | None = None
+    equipment: str = ""
+    repository: str = ""
+    project: str = ""
+    document_id: str = ""
+    unit: str = ""
+    is_latest: bool | None = None
 
     @classmethod
     def from_search_result(
@@ -174,6 +182,8 @@ class RagSource:
             start_line=result.start_line,
             end_line=result.end_line,
             code=result.code,
+            equipment=result.equipment,
+            repository=result.repository,
         )
 
     @classmethod
@@ -200,6 +210,11 @@ class RagSource:
             document_type=metadata.document_type,
             revision=metadata.revision,
             document_status=metadata.document_status,
+            equipment=metadata.equipment,
+            project=metadata.project,
+            document_id=metadata.document_id,
+            unit=metadata.unit,
+            is_latest=metadata.is_latest,
             section=metadata.section,
             subsection=metadata.subsection,
             page=metadata.page,
@@ -304,14 +319,7 @@ class RagService:
                 self._search = code_search or SemanticCodeSearch(config)
         except DocumentRetrievalError as exc:
             raise RagError(str(exc)) from exc
-        try:
-            self._llm_client = (
-                llm_client
-                if llm_client is not None
-                else create_llm_client(config.llm)
-            )
-        except LlmError as exc:
-            raise RagError(str(exc)) from exc
+        self._llm_client = llm_client
 
     def ask(
         self,
@@ -339,6 +347,7 @@ class RagService:
         _validate_options(top_k, temperature, max_tokens)
         sources = self.retrieve(
             normalized_retrieval_query,
+            _for_answer=True,
             top_k=top_k,
             filters=filters,
         )
@@ -352,7 +361,20 @@ class RagService:
                 finish_reason="no_context",
             )
 
+        select = supporting_hits if self._config.read_access else alarm_hits
+        sources = select(normalized_question, sources)
+        if not sources or all(
+            (source.semantic_score if source.semantic_score is not None else source.score) <= 0
+            and not source.exact_score and not source.lexical_score
+            for source in sources
+        ):
+            return _hold(normalized_question, (), "insufficient_evidence")
+        issue = context_issue(sources)
+        if issue:
+            return _hold(normalized_question, (), issue)
         system_prompt = _system_prompt_for(self._source_type)
+        if self._config.read_access:
+            system_prompt += "\n각 줄에 인용을 붙이고 원문의 수치·단위·비교 조건을 유지하세요."
         if normalized_conversation:
             system_prompt += CONVERSATION_SYSTEM_SUFFIX
         messages = (
@@ -364,21 +386,28 @@ class RagService:
             ChatMessage("user", _build_user_message(normalized_question, sources)),
         )
         try:
+            if self._llm_client is None:
+                self._llm_client = create_llm_client(self._config.llm)
             response = self._llm_client.chat(
                 messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
-        except LlmError as exc:
-            raise RagError(str(exc)) from exc
+        except LlmError:
+            return _hold(normalized_question, sources, "llm_unavailable")
         except Exception as exc:
             raise RagError("Local LLM answer generation failed") from exc
+        issue = answer_issue(response.content, response.finish_reason, sources,
+                             strict=bool(self._config.read_access), question=normalized_question)
+        if issue:
+            return _hold(normalized_question, sources, issue)
         return _to_rag_answer(normalized_question, sources, response)
 
     def retrieve(
         self,
         query: str,
         *,
+        _for_answer: bool = False,
         top_k: int | None = None,
         filters: (
             CodeSearchFilters
@@ -455,6 +484,15 @@ class RagService:
             raise
         except Exception as exc:
             raise RagError(f"Semantic {self._source_type} retrieval failed") from exc
+        if self._config.read_access:
+            sources = tuple(
+                replace(s, file_path="", relative_path=s.file_name if s.source_type == "document" else s.relative_path)
+                for s in sources if in_scope(s, filters, self._source_type)
+            )
+            if not _for_answer:
+                sources = supporting_hits(normalized_query, sources)
+                if context_issue(sources):
+                    return ()
         return sources
 
     def _persistent_hybrid_sources(
@@ -761,6 +799,11 @@ def _source_from_lexical(match: LexicalSearchResult) -> RagSource:
             document_type=metadata.document_type,
             revision=metadata.revision,
             document_status=metadata.document_status,
+            equipment=metadata.equipment,
+            project=metadata.project,
+            document_id=metadata.document_id,
+            unit=metadata.unit,
+            is_latest=metadata.is_latest,
             section=metadata.section,
             subsection=metadata.subsection,
             page=metadata.page,
@@ -780,6 +823,8 @@ def _source_from_lexical(match: LexicalSearchResult) -> RagSource:
             method_name=metadata.method_name,
             start_line=metadata.start_line,
             end_line=metadata.end_line,
+            equipment=metadata.equipment,
+            repository=metadata.repository,
             code=match.document,
         )
     raise RagError("Lexical index returned unsupported metadata")
@@ -1102,6 +1147,10 @@ def _format_context_source(source: RagSource) -> str:
             f"===== SOURCE {source.source_id} END =====",
         )
     )
+
+
+def _hold(question: str, sources: tuple[RagSource, ...], reason: str) -> RagAnswer:
+    return RagAnswer(question, HOLDS[reason], sources, "", reason)
 
 
 def _to_rag_answer(
