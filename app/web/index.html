@@ -45,6 +45,10 @@
         </div>
 
         <form id="query-form">
+          <div id="reader-field" hidden>
+            <label for="reader-key">읽기 전용 키</label>
+            <input id="reader-key" type="password" autocomplete="off" spellcheck="false">
+          </div>
           <label for="query">질문</label>
           <textarea id="query" name="query" rows="6" maxlength="8000" required placeholder="예: Loader Vacuum 알람 조건과 매뉴얼 복구 절차를 함께 설명해줘."></textarea>
 

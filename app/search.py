@@ -89,6 +89,8 @@ class CodeSearchResult:
     file_hash: str
     modified_time: str
     code: str
+    equipment: str = ""
+    repository: str = ""
 
     def to_dict(self, *, include_code: bool = True) -> dict[str, object]:
         payload = asdict(self)
@@ -214,6 +216,8 @@ class SemanticCodeSearch:
             chunk_index=metadata.chunk_index,
             file_hash=metadata.file_hash,
             modified_time=metadata.modified_time,
+            equipment=metadata.equipment,
+            repository=metadata.repository,
             code=match.document,
         )
 

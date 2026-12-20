@@ -55,11 +55,17 @@ form.addEventListener("submit", async (event) => {
   try {
     const response = await fetch(requestMode === "answer" ? "/v1/answer" : "/v1/retrieve", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...(byId("reader-key").value ? {Authorization: "Bearer " + byId("reader-key").value} : {}),
+      },
+      redirect: "error",
       body: JSON.stringify(payload),
       signal: state.controller.signal,
     });
     const data = await response.json();
+    if (response.status === 401) throw new Error("읽기 전용 키를 확인하세요.");
+    if (response.status === 403) throw new Error("승인된 설비와 자료 범위를 확인하세요.");
     if (!response.ok) throw new Error(data.error || `요청 실패 (${response.status})`);
     renderResult(data, requestMode);
   } catch (error) {
@@ -67,6 +73,15 @@ form.addEventListener("submit", async (event) => {
   } finally {
     setLoading(false);
   }
+});
+
+byId("reader-key").addEventListener("input", () => {
+  state.controller?.abort();
+  resetResult();
+  sourcesList.replaceChildren();
+  answerText.textContent = modelLabel.textContent = resultSummary.textContent = "";
+  notice.hidden = true;
+  emptyState.hidden = false;
 });
 
 copyButton.addEventListener("click", async () => {
@@ -86,6 +101,7 @@ async function checkHealth() {
     const response = await fetch("/health", { cache: "no-store" });
     const data = await response.json();
     if (!response.ok) throw new Error("health check failed");
+    byId("reader-field").hidden = !data.read_auth;
     dot.classList.add("ready");
     byId("health-label").textContent = "로컬 연결 정상";
     byId("equipment-label").textContent = data.equipment || "EquipmentRAG";
@@ -125,6 +141,7 @@ function renderResult(data, requestMode) {
   emptyState.hidden = true;
   notice.hidden = true;
   resultSummary.textContent = `${sources.length}개의 근거를 찾았습니다.`;
+  if (data.scope) resultSummary.textContent += " · " + data.scope.equipment + " · " + data.scope.software_build;
   if (requestMode === "answer") {
     state.lastAnswer = data.answer || "";
     answerText.textContent = state.lastAnswer;
@@ -160,6 +177,8 @@ function renderSources(sources) {
 function sourceMetadata(source) {
   const values = [];
   if (source.source_type) values.push(source.source_type === "document" ? "문서" : "코드");
+  if (source.equipment) values.push(source.equipment);
+  if (source.project || source.repository) values.push(source.project || source.repository);
   if (source.class_name) values.push(`Class · ${source.class_name}`);
   if (source.method_name) values.push(`Method · ${source.method_name}`);
   if (source.start_line) values.push(`Line · ${source.start_line}-${source.end_line}`);

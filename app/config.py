@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path, PureWindowsPath
@@ -98,6 +99,46 @@ class LoggingConfig:
 
 
 @dataclass(frozen=True)
+class ReadGrant:
+    """One server-administered reader identity and approved deployment."""
+
+    token_env: str
+    equipment: str
+    software_build: str
+    generation: str
+    project: str | None = None
+    repository: str | None = None
+    allow_answer: bool = False
+
+
+def _read_grants(data: Mapping[str, Any]) -> tuple[ReadGrant, ...]:
+    if "read_access" not in data:
+        return ()
+    rows = data["read_access"]
+    if not isinstance(rows, list) or not rows:
+        raise ConfigError("read_access must contain at least one grant")
+    grants = []
+    for row in rows:
+        if not isinstance(row, Mapping) or set(row) - ReadGrant.__dataclass_fields__.keys():
+            raise ConfigError("Invalid read_access fields")
+        entry = ReadGrant(
+            token_env=_required_string(row, "token_env", "read_access"),
+            equipment=_required_string(row, "equipment", "read_access"),
+            software_build=_required_string(row, "software_build", "read_access"),
+            generation=_required_string(row, "generation", "read_access"),
+            project=_optional_string(row, "project", "read_access"),
+            repository=_optional_string(row, "repository", "read_access"),
+            allow_answer=_boolean(row, "allow_answer", "read_access") if "allow_answer" in row else False,
+        )
+        if (not re.fullmatch(r"[A-Z_][A-Z_0-9]*", entry.token_env)
+                or not re.fullmatch(r"[a-f0-9]{32}", entry.generation)
+                or not (entry.project or entry.repository)):
+            raise ConfigError("Invalid token name, scope or generation in read_access")
+        grants.append(entry)
+    return tuple(grants)
+
+
+@dataclass(frozen=True)
 class AppConfig:
     project_root: Path
     equipment: EquipmentConfig
@@ -109,6 +150,7 @@ class AppConfig:
     logging: LoggingConfig
     document: DocumentConfig | None = None
     visual: VisualDocumentConfig | None = None
+    read_access: tuple[ReadGrant, ...] = ()
     generation_root: Path | None = None
     generation_id: str | None = None
     generation_sources: tuple[str, ...] = ()
@@ -332,6 +374,7 @@ def load_config(
 
     root = _optional_string(parsed, "generation_root", "config")
     config = AppConfig(
+        read_access=_read_grants(parsed),
         generation_root=_resolve_path(root, project_root) if root else None,
         project_root=project_root,
         equipment=EquipmentConfig(name=_required_string(equipment, "name", "equipment")),
@@ -374,6 +417,8 @@ def load_config(
         document=document_config,
         visual=_build_visual_config(visual_data, project_root),
     )
+    if config.read_access and not config.generation_root:
+        raise ConfigError("read_access requires a published generation_root")
     if config.generation_root and resolve_generation:
         from app.generations import active_config
 

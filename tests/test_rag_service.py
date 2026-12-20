@@ -322,8 +322,10 @@ class RagServiceTests(unittest.TestCase):
             search=self.search,
             llm_client=FakeLlm(error=LlmError("local model unavailable")),
         )
-        with self.assertRaisesRegex(RagError, "local model unavailable"):
-            llm_failure.ask("question")
+        held = llm_failure.ask("question")
+        self.assertEqual(held.finish_reason, "llm_unavailable")
+        self.assertEqual(len(held.sources), 2)
+        self.assertNotIn("local model unavailable", held.answer)
 
     def test_rejects_invalid_question_and_generation_options(self) -> None:
         with self.assertRaisesRegex(RagError, "question"):
