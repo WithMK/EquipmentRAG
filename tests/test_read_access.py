@@ -62,9 +62,20 @@ read_access:
         self.llm = Mock()
         self.app = ApiApplication(self.config, service_factory=lambda cfg, kind:
                                   RagService(cfg, source_type=kind, llm_client=self.llm))
+        self.addCleanup(self.close_readers, self.app)
         self.doc = "Bearer " + "d"*32
         self.mixed = "Bearer " + "r"*32
         self.request = dict(query="E-024", source_type="document", include_content=True)
+
+    @staticmethod
+    def close_readers(app):
+        # Windows cannot remove a temporary generation while Chroma maps its files.
+        for service in app._services.values():
+            for reader in (service._search, service._code_search, service._document_search):
+                if reader is not None and reader._vector_store is not None:
+                    reader._vector_store.close()
+            if service._lexical_store is not None:
+                service._lexical_store.close()
 
     def denied(self, path, data, key, status=403):
         with self.assertRaises(ApiRequestError) as exc:
@@ -136,6 +147,7 @@ read_access:
     def test_scoped_equipment_terms_and_aliases(self):
         config = replace(self.config, search=replace(self.config.search, term_aliases=(("vac", ("진공",)),)))
         app = ApiApplication(config)
+        self.addCleanup(self.close_readers, app)
         for query, kind, expected in (("VAC는?", "document", "Loader-r2.md"),
                                       ("원점으로", "document", "Stage-r2.md"),
                                       ("CheckVacuum에서", "code", "Loader.cs")):
