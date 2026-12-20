@@ -82,6 +82,7 @@ class SearchConfig:
     lexical_backend: str = "candidate"
     lexical_path: Path | None = None
     rrf_k: int = 60
+    term_aliases: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -168,6 +169,7 @@ class AppConfig:
         """Return a JSON-compatible summary without credential fields."""
 
         summary = asdict(self)
+        summary["search"]["term_alias_count"] = len(summary["search"].pop("term_aliases"))
         return _paths_to_strings(summary)
 
 
@@ -426,6 +428,23 @@ def load_config(
     return config
 
 
+def _term_aliases(search: Mapping[str, Any]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    table = search.get("term_aliases", {})
+    if not isinstance(table, Mapping) or len(table) > 256:
+        raise ConfigError("search.term_aliases must be a mapping of up to 256 terms")
+
+    def valid(word):
+        return isinstance(word, str) and re.fullmatch(r"[a-zA-Z_가-힣]{2,48}", word)
+
+    result = {}
+    for key, values in table.items():
+        if (not valid(key) or key.casefold() in result or not isinstance(values, list)
+                or not 1 <= len(values) <= 8 or not all(valid(word) for word in values)):
+            raise ConfigError("Invalid or duplicate search.term_aliases entry")
+        result[key.casefold()] = tuple(dict.fromkeys(values))
+    return tuple(result.items())
+
+
 def _build_search_config(
     search: Mapping[str, Any],
     project_root: Path,
@@ -511,6 +530,7 @@ def _build_search_config(
             else None
         ),
         rrf_k=_optional_positive_int(search, "rrf_k", "search", 60),
+        term_aliases=_term_aliases(search),
     )
 
 

@@ -88,6 +88,15 @@ class SQLiteFtsStoreTests(unittest.TestCase):
         self.assertEqual(restarted.count(), 2)
         self.assertEqual(restarted.search("generic drive", 1)[0].id, "code-other")
 
+    def test_existing_inflected_contents_and_literal_alarm_boundary(self) -> None:
+        self.store.upsert([
+            self._code_record("right", "센서에서 발생한 E-024"),
+            self._code_record("longer", "센서함 발생 E-0240"),
+        ])
+        for query in ("센서", "센서가", "E-024는 발생"):
+            with self.subTest(query=query):
+                self.assertEqual([hit.id for hit in self.store.search(query, 5)], ["right"])
+
     def test_filters_code_and_document_records_independently(self) -> None:
         self.store.upsert(
             [

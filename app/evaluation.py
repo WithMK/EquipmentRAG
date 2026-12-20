@@ -77,6 +77,7 @@ class EvaluationCaseResult:
     first_relevant_rank: int | None
     matched_expected: tuple[int, ...]
     retrieved_sources: tuple[dict[str, object], ...]
+    requires_both: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -97,6 +98,17 @@ class EvaluationReport:
     @property
     def complete_rate(self) -> float:
         return sum(c.matched_count == c.expected_count for c in self.cases) / self.case_count
+
+    @property
+    def mixed_case_count(self) -> int:
+        return sum(c.requires_both for c in self.cases)
+
+    @property
+    def mixed_complete_rate(self) -> float | None:
+        mixed = [c for c in self.cases if c.requires_both]
+        if not mixed:
+            return None
+        return sum(c.matched_count == c.expected_count for c in mixed) / len(mixed)
 
     def _source_summary(self) -> dict[str, dict[str, float | int]]:
         groups = {}
@@ -123,6 +135,8 @@ class EvaluationReport:
             "recall_at_k": self.recall_at_k,
             "mrr": self.mrr,
             "complete_rate": self.complete_rate,
+            "mixed_case_count": self.mixed_case_count,
+            "mixed_complete_rate": self.mixed_complete_rate,
             "by_source_type": self._source_summary(),
             "top_k_values": sorted({case.top_k for case in self.cases}),
             "missed_ids": [c.case_id for c in self.cases if not c.hit],
@@ -143,6 +157,9 @@ def dataset_digest(cases: Sequence[EvaluationCase]) -> str:
 def search_settings(config: AppConfig) -> dict[str, object]:
     settings = asdict(config.search)
     settings.pop("lexical_path")
+    aliases = settings.pop("term_aliases")
+    settings["term_alias_count"] = len(aliases)
+    settings["term_alias_sha256"] = hashlib.sha256(json.dumps(aliases).encode()).hexdigest()
     settings["reranker_enabled"] = settings.pop("reranker_model_path") is not None
     return settings
 
@@ -257,6 +274,8 @@ def format_evaluation_report(report: EvaluationReport) -> str:
         "",
         "Per-case results:",
     ]
+    if report.mixed_case_count:
+        lines.insert(6, f"Mixed Complete@K: {report.mixed_complete_rate:.4f} ({report.mixed_case_count} cases)")
     for result in report.cases:
         rank = result.first_relevant_rank if result.first_relevant_rank is not None else "-"
         lines.append(
@@ -379,6 +398,9 @@ def _score_case(
         source_type=case.source_type,
         top_k=top_k,
         expected_count=len(case.expected),
+        requires_both={"code", "document"}.issubset(
+            expected.get("source_type") for expected in case.expected
+        ),
         matched_count=len(matched),
         hit=bool(matched),
         recall=len(matched) / len(case.expected),

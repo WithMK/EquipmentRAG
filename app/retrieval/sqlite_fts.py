@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from app.retrieval.terms import fts_terms
 from app.models.document_models import DocumentChunkMetadata
 from app.vectorstore.chroma_store import ChunkMetadata, MetadataCodec, VectorRecord
 
@@ -54,7 +55,8 @@ _SCHEMA_VERSION = 1
 class SQLiteFtsStore:
     """Store chunk text and metadata in a serverless, incremental FTS5 index."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, equipment_terms: bool = True) -> None:
+        self._equipment_terms = equipment_terms
         self._path = path.expanduser().resolve(strict=False)
         self._connection: sqlite3.Connection | None = None
         self._lock = RLock()
@@ -236,7 +238,7 @@ class SQLiteFtsStore:
     ) -> list[LexicalSearchResult]:
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
             raise LexicalStoreError("top_k must be a positive integer")
-        match_query = _match_query(query)
+        match_query = _match_query(query, equipment_terms=self._equipment_terms)
         if not match_query:
             return []
         clauses = ["chunks_fts MATCH ?"]
@@ -357,9 +359,13 @@ def _filter_sql(filters: Mapping[str, Any]) -> tuple[list[str], list[Any]]:
     return clauses, parameters
 
 
-def _match_query(query: str) -> str:
+def _match_query(query: str, *, equipment_terms: bool = True) -> str:
     if not isinstance(query, str) or not query.strip():
         raise LexicalStoreError("query must be a non-empty string")
+    if equipment_terms:
+        # Terms contain only letters, digits and underscores. Keep Latin IDs exact.
+        return " OR ".join(f'"{term}"' for term in fts_terms(query))
+    # Frozen R0 audit path for reproducible before/after measurement.
     identifiers = _IDENTIFIER_PATTERN.findall(query)
     remainder = _IDENTIFIER_PATTERN.sub(" ", query)
     tokens = [

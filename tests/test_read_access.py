@@ -117,6 +117,24 @@ read_access:
                 self.assertNotIn("file_path", item)
                 self.assertEqual(item["equipment"], "lab")
 
+    def test_scoped_equipment_terms_and_aliases(self):
+        config = replace(self.config, search=replace(self.config.search, term_aliases=(("vac", ("진공",)),)))
+        app = ApiApplication(config)
+        for query, kind, expected in (("VAC는?", "document", "Loader-r2.md"),
+                                      ("원점으로", "document", "Stage-r2.md"),
+                                      ("CheckVacuum에서", "code", "Loader.cs")):
+            request = dict(self.request, query=query, source_type=kind, top_k=1)
+            data = app.dispatch("POST", "/v1/retrieve", request, self.mixed)[1]
+            self.assertEqual([s["file_name"] for s in data["sources"]], [expected])
+            self.assertEqual(data["query"], query)
+        request = dict(self.request, source_type="all", query="E-024는?", top_k=2)
+        data = app.dispatch("POST", "/v1/retrieve", request, self.mixed)[1]
+        self.assertEqual({s["source_id"] for s in data["sources"]}, {"C1", "D1"})
+        self.assertNotIn("E-0240", str(data))
+        self.assertNotIn("hidden", str(data))
+        request.update(query="E-024와 E-104", top_k=1)
+        self.assertEqual(app.dispatch("POST", "/v1/retrieve", request, self.mixed)[1]["sources"], [])
+
     def test_unrelated_query_skips_model(self):
         for question in ("E-992", "냉각수 농도"):
             data = self.app.dispatch("POST", "/v1/answer", dict(question=question,

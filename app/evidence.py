@@ -2,6 +2,8 @@
 
 import re
 
+from app.retrieval.terms import ALARM, alarms, query_terms, words
+
 HOLDS = {
     "insufficient_evidence": "질문과 일치하는 근거가 부족해 답변을 보류했습니다.",
     "conflicting_values": "근거에 같은 항목의 기준값이 다르게 기록되어 답변을 보류했습니다.",
@@ -14,7 +16,6 @@ HOLDS = {
     "llm_unavailable": "답변 모델을 사용할 수 없습니다. 검색된 원문을 확인하세요.",
 }
 
-_ALARM = re.compile(r"(?<![A-Za-z0-9_-])([A-Za-z]{1,8}-[0-9]{1,8}|(?:E|ALM|ERR)[0-9]{3,8})(?![A-Za-z0-9_-])", re.ASCII | re.I)
 _CITATION = re.compile(r"\[([SCD][1-9][0-9]*)\]")
 _SUSPECT = re.compile(r"\[\s*(?:[A-Za-z]\s*\d|[SCD](?:\s|\]|$)|\d+\])", re.I)
 _VALUE = re.compile(
@@ -24,10 +25,6 @@ _VALUE = re.compile(
     r"\s{0,4}(?P<after>초과|미만|이상|이하)?(?![A-Za-z0-9_])"
 )
 _OPS = {"초과": ">", "이상": ">=", "미만": "<", "이하": "<=", "≥": ">=", "≤": "<="}
-
-
-def alarms(text):
-    return {item.upper().replace("-", "") for item in _ALARM.findall(text)}
 
 
 def alarm_hits(question, sources):
@@ -44,17 +41,14 @@ def supporting_hits(question, sources):
     """For protected free text require a shared term, allowing Korean particles."""
     if alarms(question):
         return alarm_hits(question, sources)
-    terms = set()
-    for token in re.findall(r"[a-z0-9_]+|[가-힣]+", question.casefold()):
-        term = re.sub(r"(?:에서|으로|이란|에는|은|는|이|가|을|를|의|과|와|에)$", "", token)
-        if len(term) >= 2 and term not in {"알려줘", "설명해", "주세요", "무엇", "문서", "관련", "코드"}:
-            terms.add(term)
-    return tuple(s for s in sources if any(term in (s.code + " " + s.file_name).casefold()
-                                            for term in terms))
+    terms = query_terms(question)
+    return tuple(s for s in sources if terms & words(" ".join(
+        (s.code, s.file_name, s.class_name, s.method_name, s.section, s.unit)
+    )))
 
 
 def _values(text):
-    for match in _VALUE.finditer(_ALARM.sub("", text)):
+    for match in _VALUE.finditer(ALARM.sub("", text)):
         op = match["before"] or match["after"]
         yield match["number"], match["unit"], _OPS.get(op, op)
 
