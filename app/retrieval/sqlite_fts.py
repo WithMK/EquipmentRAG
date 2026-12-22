@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
-from app.retrieval.terms import fts_terms
+from app.retrieval.terms import axes, fts_terms, signal_ids
 from app.models.document_models import DocumentChunkMetadata
 from app.vectorstore.chroma_store import ChunkMetadata, MetadataCodec, VectorRecord
 
@@ -291,7 +291,7 @@ class SQLiteFtsStore:
             for key in (
                 "file_name", "relative_path", "class_name", "method_name",
                 "title", "section", "subsection", "sheet", "cell_range",
-                "document_type", "revision", "model_number", "manufacturer", "author",
+                "document_type", "revision", "model_number", "manufacturer", "author", "unit",
             )
             if metadata.get(key)
         )
@@ -393,6 +393,8 @@ def _normalized_search_text(value: str) -> str:
         token.replace("-", "").replace(".", "").casefold()
         for token in re.findall(r"[A-Za-z][A-Za-z0-9_.-]*\d[A-Za-z0-9_.-]*", value)
     ]
+    # Store compact tokens separately so a Korean particle never hides a tag.
+    aliases.extend(sorted(axes(value) | signal_ids(value)))
     return value + (" " + " ".join(aliases) if aliases else "")
 
 

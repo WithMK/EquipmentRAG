@@ -1,5 +1,9 @@
 # EquipmentRAG
 
+[Phase 7.3 설비 식별자](docs/KNOWLEDGE_DOMAINS.md) · [7.4 검색 실패 진단](docs/PHASE7_QUALITY.md) · [7.5 자동 등록과 재색인](docs/WINDOWS_LAUNCHER.md)
+
+첫 등록 전에는 `deploy\Index.bat --preview`로 변경 목록을 확인합니다. 모의 설비 문항은 `python -m examples.phase7.demo --identifiers`로 시험합니다.
+
 [Phase 7.2 KURE 리랭커](docs/PHASE72_KURE.md)에서 Base GPU 기본값, Nano 전환과 실제 모델 시험 방법을 확인할 수 있습니다. BGE-M3와 선택한 리랭커가 6 GiB를 공유합니다. 신규 설정으로 검색하려면 선택한 KURE 폴더를 준비하거나 `search.reranker`를 `"off"`로 지정하세요.
 
 [Phase 7.1 GPU와 토큰 관리](docs/PHASE71_RESOURCES.md)에서 Qwen 27B 32K 서버 설정과 GPU 운영 절차를 확인할 수 있습니다.

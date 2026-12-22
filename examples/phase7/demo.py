@@ -17,7 +17,10 @@ from examples.r0.fts_baseline import _DiscardVectors, _UnusedEmbedding
 CASES = Path(__file__).with_name("cases.jsonl")
 
 
-def populate(root):
+IDENTIFIERS = CASES.with_name("identifiers.jsonl")
+
+
+def populate(root, *, identifiers=False):
     """Synthetic data only. Model numbers, decisions and alarm numbers are fictitious."""
     for name in ("config", "code", "docs/01_Work", "docs/02_Equipment", "docs/03_Reference"):
         (root / name).mkdir(parents=True)
@@ -50,13 +53,26 @@ def populate(root):
         model = "TK-A12" + suffix
         add("03_Reference/" + model, f"형번: {model}\n제조사: 모의\n모터 정격 토크 {torque} Nm",
             "revision: r1\n")
+    if identifiers:
+        for axis, model, rev, status in (
+            ("AX12", "TK-A12", "v2.9", "active"), ("AX120", "TK-A12-P", "v2.9", "active"),
+            ("AX12", "TK-A12-P", "v2.8", "obsolete"), ("AX12", "TK-A12-P", "v3.0", "review"),
+            ("AX17", "TK-B17", "v2.9", "active"), ("AX18", "TK-B18", "v2.9", "active"),
+        ):
+            add(f"02_Equipment/Drive-{axis}_{rev}", f"유닛: {axis}\n형번: {model}\n제조사: 모의\n{axis} 이송 모터 장착 목록",
+                f"document_id: drive-{axis}\nrevision: {rev}\ndocument_status: {status}\n")
+        add("03_Reference/Manual", "형번: TK-B17\n제조사: 모의\n최대 17 Nm", "revision: r1\n")
+        for name, body in (("input", "DI_12는 진공 감지 입력 ON"), ("output", "DO12 출력 OFF"),
+                           ("near", "DI120 진공 감지 입력 OFF"), ("padded", "DI-012 입력 OFF"),
+                           ("alarm", "ALM_204 조치 확인"), ("nearalarm", "ALM-2040 조치 해제")):
+            add("02_Equipment/" + name, body, f"document_id: {name}\nrevision: r1\ndocument_status: active\n")
     return path
 
 
 @contextmanager
-def lab():
+def lab(*, identifiers=False):
     with tempfile.TemporaryDirectory() as tmp:
-        cfg = load_config(populate(Path(tmp) / "lab"))
+        cfg = load_config(populate(Path(tmp) / "lab", identifiers=identifiers))
         store = SQLiteFtsStore(cfg.search.lexical_path)
         try:
             for indexer in (IncrementalSourceIndexer, IncrementalDocumentIndexer):
@@ -70,9 +86,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--max-tokens", type=int, default=4000)
     parser.add_argument("--no-compression", action="store_true")
+    parser.add_argument("--identifiers", action="store_true")
     args = parser.parse_args()
-    with lab() as config:
-        result = run(config, CASES, modes=["lexical"],
+    with lab(identifiers=args.identifiers) as config:
+        result = run(config, IDENTIFIERS if args.identifiers else CASES, modes=["lexical"],
                      budget=Budget(max_tokens=args.max_tokens, compression=not args.no_compression))
     print(json.dumps(result, ensure_ascii=False, indent=2))
     raise SystemExit(int(bool(result["profiles"]["lexical"]["metrics"]["failed_ids"])))

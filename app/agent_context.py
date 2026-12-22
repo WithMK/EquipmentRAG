@@ -8,11 +8,11 @@ import re
 import time
 from uuid import uuid4
 
-from app.evidence import context_issue
-from app.knowledge import source_text
+from app.evidence import context_issue, source_signals
+from app.knowledge import part_axes, source_text
 from app.operations import ApiRequestError
 from app.rag_service import RagSource
-from app.retrieval.terms import alarms, exact_hit, exact_terms, query_terms, words
+from app.retrieval.terms import exact_hit, exact_terms, query_terms, signal_ids, words
 
 
 @dataclass(frozen=True)
@@ -85,9 +85,9 @@ def context_size(items):
     return len(data), (ascii_count + 2) // 3 + 2 * (len(data) - ascii_count)
 
 
-def select_context(query, sources, budget: Budget, *, issue=None, history=False, token_counter=None):
+def select_context(query, sources, budget: Budget, *, issue=None, history=False, token_counter=None, drop_reasons=None):
     """Return public excerpts and exactly the corresponding original chunks."""
-    requested = alarms(query)
+    requested = signal_ids(query)
     retrieval_id = uuid4().hex
     terms, ids = query_terms(query), exact_terms(query)
     selected, originals = [], {}
@@ -102,12 +102,13 @@ def select_context(query, sources, budget: Budget, *, issue=None, history=False,
     }
     status = reasons[issue] if issue else ("SUCCESS" if sources else "NO_EVIDENCE")
 
-    # Retain rank within each tier. Cover distinct requested alarms before reserving
+    # Retain rank within each tier. Cover distinct requested signals before reserving
     # a place for a second source type. Never substitute E-0240 for E-024.
     missing = requested.copy()
     remaining = [s for s in sources if s.code.strip() and
-                 (not requested or requested & alarms(s.code + " " + s.model_number))]
+                 (not requested or requested & source_signals(s))]
     related = []
+    axis_lookup = bool(part_axes(query))
     if ids and not requested:
         # When a query names a symbol keep references to it, including callers.
         # A similarly named method is not a substitute for the requested one.
@@ -116,13 +117,15 @@ def select_context(query, sources, budget: Budget, *, issue=None, history=False,
             body = source_text(source)
             if exact_hit(ids, body):
                 direct.append(source)
-            elif terms & words(body):
+            elif (terms & words(body)) or (axis_lookup and source.domain == "reference"):
+                # The installed-model check has already linked this catalog
+                # entry to the axis, whose tag is local to the equipment.
                 related.append(source)
         remaining = direct + related if direct else []
     kinds = set()
     while status == "SUCCESS" and remaining and len(selected) < budget.max_sources:
         index = next((i for i, s in enumerate(remaining)
-                      if missing and missing & alarms(s.code + " " + s.model_number)), None)
+                      if missing and missing & source_signals(s)), None)
         if index is None:
             index = next((i for i, s in enumerate(remaining) if (s.domain or s.source_type) not in kinds), 0)
         source = remaining.pop(index)
@@ -140,21 +143,29 @@ def select_context(query, sources, budget: Budget, *, issue=None, history=False,
         candidate = [*selected, item]
         chars, tokens = context_size(candidate)
         if chars > budget.max_chars:
+            if drop_reasons is not None:
+                drop_reasons[source.source_id] = "character_limit"
             continue
         if token_counter:
             tokens = token_counter(json.dumps(candidate, ensure_ascii=False, separators=(",", ":")))
         if tokens > budget.max_tokens:
+            if drop_reasons is not None:
+                drop_reasons[source.source_id] = "token_limit"
             continue
         measured = tokens
         if not source.source_id or source.source_id in originals:
             raise ApiRequestError("Invalid source identifiers", status=503)
         selected.append(item)
         originals[source.source_id] = source
-        missing -= alarms(text + " " + source.model_number)
+        missing -= source_signals(source, text)
         seen.add(key)
         kinds.add(source.domain or source.source_type)
 
-    if status == "SUCCESS" and (not selected or missing):
+    if drop_reasons is not None and len(selected) == budget.max_sources:
+        for source in remaining:
+            drop_reasons[source.source_id] = "source_limit"
+    missing_installation = axis_lookup and not any(s.domain == "equipment" for s in originals.values())
+    if status == "SUCCESS" and (not selected or missing or missing_installation):
         selected, originals = [], {}
         status = "INSUFFICIENT_EVIDENCE"
     chars, tokens = context_size(selected) if selected else (0, 0)

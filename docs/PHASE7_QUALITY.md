@@ -20,6 +20,17 @@ python -m examples.phase7.demo --max-tokens 300
 
 마지막 명령은 의도적으로 종료 코드 1을 반환합니다. 검색된 근거 16개 중 복합 질문에서 6개가 빠집니다. 예를 들어 q03은 장착 목록과 매뉴얼이 모두 있어야 온전한 근거가 됩니다. 모의 자료에는 임의의 알람, 결정 사유, 형번과 수치가 포함됩니다. 이 결과는 평가 기능을 시험한 값이며 현장 정확도나 권장 예산을 의미하지 않습니다.
 
+### Phase 7.3 식별자 시험
+
+[식별자 12문항](../examples/phase7/identifiers.jsonl)은 기존 12문항과 별도로 실행합니다. 유사 축과 옵션 형번, 검토본과 구개정, 없는 매뉴얼, 입출력 구분, 복수 신호, 알람 앞자리 혼동을 시험합니다. 두 명령 모두 임시 자료만 사용합니다. 두 번째 명령은 설정에서 모델과 검색 설정을 가져와 실제 BGE-M3와 KURE Nano를 로딩합니다. 사용자 문서와 운영 색인은 열지 않습니다.
+
+```powershell
+python -m examples.phase7.demo --identifiers
+python -m examples.phase7.kure --config ..\config\runtime.yaml --reranker nano --identifiers
+```
+
+`--identifiers`를 빼면 기존 문항으로 시험합니다. 두 번째 명령에 `--require-gpu`를 추가하면 **두 모델 모두** GPU에서 실행됐는지 검사합니다. Nano를 CPU에 명시적으로 배치했으면 이 옵션을 생략하고 보고서에서 각 모델의 `device`, `load_count`, `fallback`을 확인하세요.
+
 ## 2. 사내 승인 문항 작성
 
 [현장 검수 양식](../examples/r0/field-template.csv)으로 질문, 실제 근거와 위치를 확인한 뒤 UTF-8 JSONL에 한 줄씩 저장합니다. 자료와 평가 결과는 사내 전용 폴더에서 관리합니다. 실제 업무 중 놓친 질문을 추가하고, 같은 사안의 표현 변형은 개발용과 최종 검수용 한쪽에만 둡니다.
@@ -108,3 +119,26 @@ python -m app quality --config $cfg --dataset $set --warmup --table `
 ```
 
 `--require-all`은 문항 하나라도 실패하면, `--fail-on-regression`은 이전보다 나빠진 문항이 있으면 1을 반환합니다. `--min-answer-pass-rate`는 `--answers`와 함께 사용합니다. 요구한 지표가 null인 경우 기준을 충족하지 못한 것으로 처리합니다.
+
+## Phase 7.4 · 실패 원인 확인과 공유용 집계
+
+현장 PC의 승인된 문항과 색인으로 실행합니다. 설정과 문항 경로는 실제 위치에 맞춥니다. 평가 프로세스가 모델을 로딩하므로 VRAM 예산이 빠듯하면 실행 중인 검색 서비스를 종료한 뒤 시험하세요. 아래 명령은 LLM을 호출하지 않습니다.
+
+```powershell
+python -m app quality --config ..\config\runtime.yaml --dataset ..\eval\field.jsonl --modes hybrid reranked --reranker nano --table --output ..\eval\local-01.json --share-output ..\eval\summary-01.json
+```
+
+- `--table`은 실패 유형별 건수와 확인할 항목을 출력합니다. Hybrid와 Reranked를 함께 실행하면 같은 문항의 검색 순위, 필수 근거, 금지 근거와 실패 사유의 변화를 `rerank_comparison`에 기록합니다. 순위가 오르고 근거가 사라지는 경우처럼 한 문항이 개선과 회귀에 함께 나타날 수 있습니다.
+- `--output`에는 사내 대조용 문항 ID와 문항별 결과가 있습니다. 재시험에서 `--baseline`으로 사용할 수 있습니다. `--share-output`은 모드별 수치와 정해진 진단 코드별 건수만 기록합니다. 문항 ID, 경로, 질의, 원문, 해시, 개별 실패 설명과 설정을 제외합니다. 공유 전 사내 반출 기준을 확인하세요. 두 파일은 각각 새 경로에 저장하며 덮어쓰지 않습니다.
+- `--share-output`과 함께 `--details`나 `--table`을 지정하면 화면에 문항 ID가 표시됩니다. 두 옵션을 생략하면 화면에도 집계만 출력합니다. 기준선 비교에는 내부용 보고서를 사용하세요.
+
+| 진단 코드 | 관찰 결과와 확인 순서 |
+| --- | --- |
+| `no_candidates`, `target_absent` | 권한과 검색 정책을 적용한 뒤 후보가 비었거나 상위 K개에 필수 근거가 없습니다. 색인 상태와 필터, 질의 표기, 후보 순위를 차례로 확인합니다. |
+| `forbidden_source` | 금지 출처가 후보에 들어왔습니다. 해당 문서의 개정과 식별자를 대조합니다. |
+| `source_limit`, `character_limit`, `token_limit` | 필수 근거 후보가 각각 출처 수, 문자 수, 토큰 한도에 걸렸습니다. 한 번에 한 설정만 바꿔 재시험합니다. |
+| `compression`, `selection` | 선택한 원문에서 필요한 구절이 압축 중 빠졌거나 다른 선택 규칙으로 제외됐습니다. 동일 문항을 압축 없이 대조합니다. |
+| `status`, `policy` | 기대 상태나 경고와 실제 결과가 다릅니다. 현행 개정과 적용 근거를 확인합니다. |
+| `generation`, `citation` | `--answers` 실행 시 생성 문구, 길이 또는 근거 인용 검사가 실패했습니다. |
+
+`loss_reasons`의 키는 해당 문항 `expected`의 1부터 시작하는 번호입니다. 여러 원문이 같은 근거를 만족하면 압축으로 빠진 경우를 먼저 표시하고, 이외에는 가장 높은 순위의 일치 후보를 기준으로 합니다. 한 문항에 여러 진단이 붙을 수 있습니다.

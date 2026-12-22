@@ -62,7 +62,43 @@ def _hits(matchers, sources):
     return [i for i, matcher in enumerate(matchers, 1) if any(_matches(s, matcher) for s in sources)]
 
 
-def score(case, candidates, result, elapsed_ms, top_k):
+# Fixed codes allow operators to share counts without sending query text or case IDs.
+GUIDANCE = {
+    "no_candidates": "색인 완료 여부와 읽기 범위, 식별자 표기를 확인하세요.",
+    "target_absent": "상위 검색 결과의 순위, top_k, 문서 개정과 필터를 확인하세요.",
+    "forbidden_source": "유사 형번, 구개정, 다른 설비가 검색됐는지 확인하세요.",
+    "character_limit": "문자 한도와 원문 조각 크기를 확인하세요.",
+    "token_limit": "근거 토큰 한도와 모델의 남은 입력 공간을 확인하세요.",
+    "source_limit": "복합 질문에 필요한 근거 수와 max_sources를 비교하세요.",
+    "compression": "같은 문항을 --no-compression으로 다시 평가하세요.",
+    "selection": "식별자 일치 여부와 중복 제거, 근거 보류 조건을 확인하세요.",
+    "status": "예상 상태와 실제 상태, 개정 충돌, 값 충돌을 확인하세요.",
+    "policy": "적용 형번, 매뉴얼, 배포 근거와 기대 경고를 대조하세요.",
+    "generation": "답변의 필수 문구, 금지 문구와 생성 한도를 확인하세요.",
+    "citation": "인용 출처와 해당 행의 식별자, 수치, 단위를 확인하세요.",
+}
+
+
+def diagnose(row):
+    """Report observed stage failures only. A top-k miss does not prove a bad index."""
+    stages = set(row["loss_reasons"].values())
+    if row["missing"]:
+        stages.add("target_absent" if row["candidates"] else "no_candidates")
+    for reason, stage in (("forbidden_source", "forbidden_source"), ("unexpected_status", "status"),
+                          ("unexpected_warnings", "policy")):
+        if reason in row["reasons"]:
+            stages.add(stage)
+    for issue in row.get("answer", {}).get("issues", []):
+        if issue == "context_unavailable":
+            stages.add("selection")
+        elif issue in {"missing_phrase", "forbidden_phrase", "incomplete_answer", "token_budget_exceeded"}:
+            stages.add("generation")
+        else:
+            stages.add("citation")
+    return sorted(stages)
+
+
+def score(case, candidates, result, elapsed_ms, top_k, drop_reasons=None):
     by_id = {s.source_id: s for s in candidates}
     by_rank = {s.source_id: i for i, s in enumerate(candidates, 1)}
     returned = [replace(by_id[item["source_id"]], code=item.get("text", item.get("code", "")))
@@ -72,6 +108,15 @@ def score(case, candidates, result, elapsed_ms, top_k):
     kept = _hits(case.expected, returned)
     missing = sorted(set(range(1, len(case.expected) + 1)) - set(found))
     lost = sorted(set(found) - set(kept))
+    loss_reasons = {}
+    for index in lost:
+        matches = [s.source_id for s in candidates if _matches(s, case.expected[index - 1])]
+        if any(s.source_id in matches for s in returned):
+            reason = "compression"
+        else:
+            # When duplicates exist, diagnose the highest-ranked matching candidate.
+            reason = (drop_reasons or {}).get(matches[0], "selection")
+        loss_reasons[str(index)] = reason
     forbidden = _hits(case.forbidden, candidates)
     warnings = result["policy"]["warnings"]
     reasons = []
@@ -96,7 +141,8 @@ def score(case, candidates, result, elapsed_ms, top_k):
             domains.setdefault(domain, []).append(i)
     return dict(id=case.case_id, top_k=top_k, expected=len(case.expected),
                 first_rank=ranks[0] if ranks else None, retrieved=found, retained=kept, lost=lost,
-                missing=missing, forbidden=forbidden, status=result["status"], warnings=warnings,
+                missing=missing, loss_reasons=loss_reasons, forbidden=forbidden,
+                status=result["status"], warnings=warnings,
                 reasons=reasons, domain_targets=domains, context_ms=round(elapsed_ms, 3),
                 candidates=len(candidates), selected=len(returned),
                 ranked_domains=[s.domain or "unclassified" for s in candidates],
@@ -154,6 +200,7 @@ def summarize(rows):
         total_token_savings=ratio(before - after, before),
         compression_savings=ratio(selected - after, selected),
         p95_context_ms=times[math.ceil(len(times) * .95) - 1],
+        diagnostics=dict(Counter(stage for r in rows for stage in r["diagnostics"])),
         failures=dict(Counter(reason for r in rows for reason in r["reasons"])),
         failed_ids=[r["id"] for r in rows if r["reasons"]],
     )

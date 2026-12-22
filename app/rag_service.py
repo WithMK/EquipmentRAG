@@ -13,15 +13,15 @@ from typing import Protocol
 
 from app.config import AppConfig, ConfigError, load_config
 from app.access import in_scope
-from app.knowledge import DOMAINS, policy_warnings, preferences, rank_sources
-from app.evidence import HOLDS, alarm_hits, answer_issue, context_issue, supporting_hits
+from app.knowledge import DOMAINS, axis_installation, part_axes, policy_warnings, preferences, rank_sources
+from app.evidence import HOLDS, answer_issue, context_issue, signal_hits, source_signals, supporting_hits
 from app.embedding.embedding_service import LocalEmbeddingService
 from app.llm.base import ChatMessage, LlmClient, LlmError, LlmResponse, LlmUsage
 from app.llm.factory import create_llm_client
 from app.llm.llama_client import TokenBudgetExceeded, TokenCounterUnavailable
 from app.models.document_models import DocumentChunkMetadata
 from app.retrieval.terms import (
-    ALARM, alarms, exact_hit, exact_terms as _exact_terms, expand_aliases, query_terms, words,
+    ALARM, exact_hit, exact_terms as _exact_terms, expand_aliases, io_tags, query_terms, signal_ids, words,
 )
 from app.retrieval.document_retriever import (
     DocumentRetrievalError,
@@ -385,10 +385,13 @@ class RagService:
                 finish_reason="no_context",
             )
 
-        if self._config.read_access:
+        if part_axes(normalized_question):
+            # A separate retrieval_query must not substitute another axis.
+            sources = rank_sources(normalized_question, sources)
+        elif self._config.read_access:
             sources = supporting_hits(expand_aliases(normalized_question, self._config.search.term_aliases), sources)
         else:
-            sources = alarm_hits(normalized_question, sources)
+            sources = signal_hits(normalized_question, sources)
         if not sources or all(
             (source.semantic_score if source.semantic_score is not None else source.score) <= 0
             and not source.exact_score and not source.lexical_score
@@ -520,7 +523,7 @@ class RagService:
                     candidate_limit=candidate_limit,
                     filters=filters,
                 )
-            elif _missing_alarm(normalized_query, sources):
+            elif _missing_signal(normalized_query, sources):
                 sources = ()
             elif use_extended_candidates:
                 sources = _rerank_sources(
@@ -553,16 +556,18 @@ class RagService:
                 replace(s, file_path="", relative_path=s.file_name if s.source_type == "document" else s.relative_path)
                 for s in sources if in_scope(s, filters, self._source_type)
             )
-            if not _for_answer:
+            if not _for_answer and not part_axes(normalized_query):
                 relevant = supporting_hits(expand_aliases(normalized_query, self._config.search.term_aliases), sources)
                 if sources and not relevant:
                     return (), "insufficient_evidence"
                 sources = relevant
-        sources = rank_sources(normalized_query, sources)
+        explicit_edition = (isinstance(filters, DocumentSearchFilters) and filters.document_id
+                            and filters.revision and filters.is_latest is not True)
+        sources = rank_sources(normalized_query, sources, history=bool(explicit_edition))
         selected = _select_sources(normalized_query, sources, limit, mixed=self._source_type == "all")
         if self._config.read_access and not _for_answer:
             issue = context_issue(selected, by_unit=by_unit)
-            if issue or (selected and not alarm_hits(normalized_query, selected)):
+            if issue or (selected and not signal_hits(normalized_query, selected)):
                 return (), issue or "insufficient_evidence"
         return selected, None
 
@@ -587,7 +592,7 @@ class RagService:
             lexical_weight=self._config.search.lexical_weight,
             rrf_k=self._config.search.rrf_k,
         )
-        if _missing_alarm(query, fused):
+        if _missing_signal(query, fused):
             return ()
         if self._reranker is not None and fused:
             fused = _rerank_fused(
@@ -639,7 +644,25 @@ class RagService:
                 limit,
                 filters=metadata_filters(effective, source_type=self._source_type),
             )
-        return tuple(_source_from_lexical(match) for match in matches)
+        sources = tuple(_source_from_lexical(match) for match in matches)
+        if (self._source_type == "code" or not part_axes(query)
+                or "reference" not in preferences(query)):
+            return sources
+
+        # A manual need not name the machine's local axis. Search once by the
+        # installed part number, retaining every caller and reader restriction.
+        scope = document_filter if self._source_type == "all" else effective
+        if scope.domain and scope.domain != "reference":
+            return sources
+        rows = axis_installation(query, sources)
+        if not rows:
+            return sources
+        manual_scope = replace(scope, domain="reference")
+        extra = self._lexical_store.search(
+            rows[0].model_number, limit, filters=metadata_filters(manual_scope, source_type="document"),
+        )
+        seen = {s.record_id for s in sources if s.source_type == "document"}
+        return sources + tuple(_source_from_lexical(m) for m in extra if m.id not in seen)
 
     def _search_exact(
         self,
@@ -949,10 +972,9 @@ def _rrf_fuse(
     )
 
 
-def _missing_alarm(query: str, sources: Sequence[RagSource]) -> bool:
-    # A bare alarm ID with zero exact hits has no evidence. Do not spend a
-    # reranking batch on near misses or let a vector neighbor change that status.
-    return bool(ALARM.fullmatch(query)) and not alarm_hits(query, sources)
+def _missing_signal(query: str, sources: Sequence[RagSource]) -> bool:
+    # Never spend a reranking batch on a missing bare alarm or I/O address.
+    return bool(ALARM.fullmatch(query) or io_tags(query)) and not signal_hits(query, sources)
 
 
 def _rerank_fused(
@@ -981,16 +1003,16 @@ def _rerank_fused(
 def _select_sources(
     query: str, sources: Sequence[RagSource], limit: int, *, mixed: bool,
 ) -> tuple[RagSource, ...]:
-    """Prefer the requested alarm and reserve a slot for a supported second type."""
+    """Prefer the requested signals and reserve a slot for a supported second type."""
     ranked = list(sources)
-    requested = alarms(query)
+    requested = signal_ids(query)
     if requested:
         # A longer code (E-0240) is never evidence for E-024. Keep generic
         # context after actual hits only for the unrestricted search view.
         coverage, extra, generic = [], [], []
         remaining = requested.copy()
         for source in ranked:
-            found = alarms(source.code + ' ' + source.model_number)
+            found = source_signals(source)
             if remaining & found:
                 coverage.append(source)
                 remaining.difference_update(found)
@@ -998,20 +1020,20 @@ def _select_sources(
                 extra.append(source)
             elif not found:
                 generic.append(source)
-        ranked = coverage + extra + generic
+        ranked = coverage + extra + ([] if io_tags(query) else generic)
     selected = ranked[:limit]
     # Explicit document comparisons must retain both domains even with top_k=2.
     planned = preferences(query)[:limit]
     covered = len(planned) >= 2 and all(any(s.domain == d for s in selected) for d in planned)
     if (mixed and not covered and limit >= 2 and len(selected) == limit
             and len({s.source_type for s in selected}) == 1):
-        needed = requested.difference(*(alarms(s.code + ' ' + s.model_number) for s in selected[:-1])) if requested else set()
+        needed = requested.difference(*(source_signals(s) for s in selected[:-1])) if requested else set()
         for candidate in ranked[limit:]:
             if candidate.source_type == selected[0].source_type:
                 continue
             if requested:
                 # Never lose the sole evidence for one of several requested alarms.
-                found = alarms(candidate.code + ' ' + candidate.model_number)
+                found = source_signals(candidate)
                 supported = bool(requested & found) and needed <= found
             else:
                 supported = candidate.exact_score is not None or bool(candidate.lexical_score)
@@ -1177,6 +1199,7 @@ def _format_context_source(source: RagSource) -> str:
                 f"Score: {source.score:.6f}",
                 f"File: {source.file_name}",
                 f"Domain: {source.domain or 'unclassified'}",
+                f"Unit: {source.unit}",
                 f"Manufacturer / model: {source.manufacturer} {source.model_number}",
                 f"Author / date: {source.author} {source.created_date}",
                 f"Type: {source.document_type or 'Unknown'}",
