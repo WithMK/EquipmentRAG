@@ -60,6 +60,27 @@ v3.0을 적용할 때 v2.9를 `obsolete / false`, v3.0을 `active / true`로 바
 | 협력업체와 합의한 내용이 구현에 반영됐나? | Work → Equipment → Code | 합의, 사양 변경, 구현을 각각 인용 |
 | 전 개정 대비 변경 사항은? | Equipment → Work | 이전 판은 아래 이력 조회로 별도 확인 |
 
+### Phase 7.2 · 축 번호로 장착 부품 찾기
+
+`AX12 모터 형번 알려줘`는 개정이 확인된 현행 Equipment에서 해당 축에 연결된 형번을 찾습니다. `AX12`, `ax12`, `AX-12`, `AX_12`는 같은 축으로 봅니다. `AX120`, `AX012`, `AX12-P`, `AX4R-022N-NNNN-FL`은 다른 식별자입니다. 이 규칙은 부품 식별·사양 질문에 적용하며, 메일 협의나 코드 구현을 묻는 질문은 기존 검색 정책을 따릅니다.
+
+한 축의 장착 자료에 다음과 같이 메타데이터를 붙이면 됩니다. 아래 형번과 제조사는 검증용 가상 값입니다.
+
+```yaml
+unit: AX12
+document_id: demo-ax12-motor
+revision: v2.9
+document_status: active
+is_latest: true
+model_number: TK-A12
+manufacturer: 모의
+```
+
+- 축 표기는 `unit`, 절 제목 또는 본문에 적습니다. 형번은 `model_number` 또는 지원하는 문서의 `형번:` 줄에서 가져옵니다. 여러 축이 한 표에 섞여 있으면 축별로 구분된 근거를 준비합니다. 표의 각 행과 형번을 자동으로 연결하지 않습니다.
+- `AX12 모터 정격 토크`에는 같은 설비와 프로젝트의 Reference도 필요합니다. 형번은 옵션 접미사까지, 제조사는 장착 자료에 기록된 경우 일치해야 합니다. 하이브리드·FTS 검색에서는 확인한 형번으로 매뉴얼을 한 번 더 찾습니다. 처음 지정한 검색 필터와 권한은 유지됩니다.
+- 검색된 현행 후보에 축이 여러 개이거나 형번이 서로 다르면 `INSTALLED_MODEL_UNCONFIRMED`로 표시하고 추측하지 않습니다. 매뉴얼이 누락되거나 근거 예산이 부족하면 `MATCHING_REFERENCE_MISSING` 경고를 확인합니다. 과거 자료는 아래 이력 조회로만 비교합니다.
+- 기존 DB 형식은 유지합니다. 축 번호가 `unit` 메타데이터에만 있거나 밑줄로 표기된 기존 자료는 새 검색어를 반영하려면 해당 자료를 다시 색인합니다.
+
 ### 검색 요청
 
 기존 `source_type`은 `all`, `document`, `code`를 유지합니다. 문서만 검색할 때 `filters.document.domain`은 `work`, `equipment`, `reference` 중 하나입니다. 아래 예를 `POST /v1/context` 또는 MCP `search_knowledge`에 사용합니다.
@@ -106,4 +127,4 @@ v3.0을 적용할 때 v2.9를 `obsolete / false`, v3.0을 `active / true`로 바
 
 ## 검증
 
-저장소 루트에서 `python -m unittest discover -s tests -v`를 실행합니다. MCP 왕복 시험에는 [MCP 의존성](AGENT_MCP.md)이 필요합니다. `test_knowledge.py`는 분류·개정 전환·형번·배포 조건을, `test_launcher.py`는 동명 파일과 YAML 갱신을 검증합니다. `test_domain_integration.py`는 임시 설비 자료와 고정 임베딩을 사용해 실제 ChromaDB, SQLite FTS5, API, MCP를 연결하고 위 여섯 질문 유형의 출처 순서를 확인합니다. 운영 모델의 검색 품질과 실물 설비의 배포 상태는 이 시험 범위에 포함되지 않습니다.
+저장소 루트에서 `python -m unittest discover -s tests -v`를 실행합니다. MCP 왕복 시험에는 [MCP 의존성](AGENT_MCP.md)이 필요합니다. `test_knowledge.py`는 분류·개정 전환·형번·배포 조건을, `test_launcher.py`는 동명 파일과 YAML 갱신을 검증합니다. `test_domain_integration.py`는 임시 설비 자료와 고정 임베딩을 사용해 실제 ChromaDB, SQLite FTS5, API, MCP를 연결하고 질문 유형별 출처 순서와 권한을 확인합니다. `test_axis_lookup.py`는 유사 축 번호·옵션·현행 개정과 장착 형번의 충돌을 검사합니다. 운영 모델의 검색 품질과 실물 설비의 배포 상태는 이 시험 범위에 포함되지 않습니다.

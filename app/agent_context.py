@@ -9,7 +9,7 @@ import time
 from uuid import uuid4
 
 from app.evidence import context_issue
-from app.knowledge import source_text
+from app.knowledge import part_axes, source_text
 from app.operations import ApiRequestError
 from app.rag_service import RagSource
 from app.retrieval.terms import alarms, exact_hit, exact_terms, query_terms, words
@@ -107,6 +107,7 @@ def select_context(query, sources, budget: Budget, *, issue=None, history=False)
     remaining = [s for s in sources if s.code.strip() and
                  (not requested or requested & alarms(s.code + " " + s.model_number))]
     related = []
+    axis_lookup = bool(part_axes(query))
     if ids and not requested:
         # When a query names a symbol keep references to it, including callers.
         # A similarly named method is not a substitute for the requested one.
@@ -115,7 +116,9 @@ def select_context(query, sources, budget: Budget, *, issue=None, history=False)
             body = source_text(source)
             if exact_hit(ids, body):
                 direct.append(source)
-            elif terms & words(body):
+            elif (terms & words(body)) or (axis_lookup and source.domain == "reference"):
+                # The installed-model check has already linked this catalog
+                # entry to the axis, whose tag is local to the equipment.
                 related.append(source)
         remaining = direct + related if direct else []
     kinds = set()
@@ -147,7 +150,8 @@ def select_context(query, sources, budget: Budget, *, issue=None, history=False)
         seen.add(key)
         kinds.add(source.domain or source.source_type)
 
-    if status == "SUCCESS" and (not selected or missing):
+    missing_installation = axis_lookup and not any(s.domain == "equipment" for s in originals.values())
+    if status == "SUCCESS" and (not selected or missing or missing_installation):
         selected, originals = [], {}
         status = "INSUFFICIENT_EVIDENCE"
     chars, tokens = context_size(selected) if selected else (0, 0)
