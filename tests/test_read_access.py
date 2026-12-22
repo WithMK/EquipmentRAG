@@ -171,6 +171,22 @@ read_access:
         self.assertLess(data["stats"]["estimated_tokens"], full["stats"]["estimated_tokens"])
         self.llm.chat.assert_not_called()
 
+    def test_verify_answer_checks_grant_and_generation(self):
+        request = dict(query="E-731", source_type="document")
+        data = self.app.dispatch("POST", "/v1/context", request, self.doc)[1]
+        route = "/v1/verify-evidence"
+        draft = dict(retrieval_id=data["retrieval_id"], answer="E-731 지연은 250ms 이하 [S1]")
+        self.denied(route, draft, "", 401)
+        self.denied(route, draft, self.mixed, 404)
+        self.denied(route, dict(draft, filters={}), self.doc, 400)
+        result = self.app.dispatch("POST", route, draft, self.doc)[1]
+        self.assertEqual(result["status"], "PASS", result)
+        self.assertEqual(result["scope"], data["scope"])
+        self.assertNotIn("250ms", str(result))
+        with patch.object(Path, "read_text", return_value='{"current":"changed"}'):
+            self.denied(route, draft, self.doc, 503)
+        self.llm.chat.assert_not_called()
+
     def test_agent_context_held_results_are_not_replayable(self):
         for query, limit in (("E-024와 E-104", 1), ("E-992", 8)):
             req = dict(query=query, source_type="all", max_sources=limit)
@@ -184,8 +200,13 @@ read_access:
         from test_mcp_server import HAS_MCP, exercise_client
         if not HAS_MCP:
             self.skipTest("Optional requirements-mcp.txt")
-        _, scope, data, detail, _ = asyncio.run(
-            exercise_client(self.app, key=self.mixed[7:], query="E-024 정렬 기준"))
+        _, scope, data, detail, _, valid, invalid = asyncio.run(
+            exercise_client(self.app, key=self.mixed[7:], query="E-024 정렬 기준",
+                            draft="E-024 기준은 500ms [D1]", wrong="E-024 기준은 500ms 이하 [D1]"))
+        self.assertEqual(valid["status"], "PASS", valid)
+        self.assertEqual(valid["scope"], data["scope"])
+        self.assertEqual(invalid["status"], "REJECT")
+        self.assertEqual(invalid["issues"][0]["code"], "CONDITION_MISMATCH")
         self.assertEqual(scope["scope"], data["scope"])
         self.assertEqual(data["status"], "SUCCESS")
         self.assertEqual({s["source_type"] for s in data["sources"]}, {"code", "document"})

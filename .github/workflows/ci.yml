@@ -29,6 +29,8 @@ jobs:
         run: |
           python -m unittest discover -s tests -p test_agent_context.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -p test_agent_verification.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s tests -p test_mcp_server.py -v
       - run: python -m unittest discover -s tests -p test_ingestion.py -v
       - name: Verify backend-limited Chroma request batching

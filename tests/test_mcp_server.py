@@ -14,7 +14,8 @@ from test_api import _config, _FakeService
 HAS_MCP = importlib.util.find_spec("mcp") is not None
 
 
-async def exercise_client(app, *, key="", query="CheckVacuum", kind="all"):
+async def exercise_client(app, *, key="", query="CheckVacuum", kind="all",
+                          draft="CheckVacuum() [C1]", wrong="CheckVacuumExtra() [C1]"):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
@@ -44,7 +45,10 @@ async def exercise_client(app, *, key="", query="CheckVacuum", kind="all"):
                 data = await call("search_knowledge", query=query, source_type=kind)
                 detail = await call("get_evidence", evidence_id=data["sources"][0]["evidence_id"])
                 unknown = await call("get_evidence", evidence_id=data["retrieval_id"] + ".D999")
-                return tools, scope, data, detail, unknown
+                async def verify(answer):
+                    return await call("verify_evidence", retrieval_id=data["retrieval_id"], answer=answer)
+
+                return tools, scope, data, detail, unknown, await verify(draft), await verify(wrong)
         finally:
             http.shutdown()
             thread.join(timeout=5)
@@ -55,13 +59,17 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
     async def test_stdio_round_trip(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         app = ApiApplication(_config(root), service_factory=lambda *_: _FakeService())
-        tools, scope, data, detail, unknown = await exercise_client(app)
-        self.assertEqual({t.name for t in tools}, {"get_scope", "search_knowledge", "get_evidence"})
+        tools, scope, data, detail, unknown, valid, invalid = await exercise_client(app)
+        self.assertEqual({t.name for t in tools},
+                         {"get_scope", "search_knowledge", "get_evidence", "verify_evidence"})
         self.assertTrue(all(t.annotations.readOnlyHint for t in tools))
         self.assertEqual(scope["scope"]["mode"], "local")
         self.assertEqual(data["status"], "SUCCESS")
         self.assertEqual(data["sources"][0], detail["source"])
         self.assertEqual(unknown["status"], "NOT_FOUND")
+        self.assertEqual(valid["status"], "PASS")
+        self.assertEqual(invalid["status"], "REJECT")
+        self.assertEqual(invalid["issues"][0]["code"], "IDENTIFIER_MISMATCH")
 
     async def test_operator_controls_auth_and_network(self):
         from app.mcp_server import build_server
@@ -82,3 +90,16 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                     status, json={"debug": "private"})):
                 _, result = await server.call_tool("search_knowledge", {"query": "test"})
                 self.assertEqual(result, {"status": expected})
+
+    async def test_verify_requires_a_bound_complete_response(self):
+        import httpx
+        from app.mcp_server import build_server
+        server = build_server("http://127.0.0.1:8765", "k"*32)
+        payload = {"retrieval_id": "a"*32, "answer": "500ms [S1]"}
+        reply = dict(scope={"project": "lab"}, status="PASS", method="rules",
+                     retrieval_id="a"*32, evidence_ids=["a"*32 + ".S1"], issues=[])
+        for change in (dict(retrieval_id="b"*32), dict(issues=[{}]), dict(evidence_ids=[])):
+            with patch.object(httpx.AsyncClient, "post", return_value=httpx.Response(
+                    200, json={**reply, **change})):
+                _, result = await server.call_tool("verify_evidence", payload)
+                self.assertEqual(result, {"status": "SERVICE_UNAVAILABLE"})

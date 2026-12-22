@@ -167,6 +167,7 @@ class Snapshot:
     epoch: int
     kind: str
     filters: object
+    query: str
     sources: dict[str, RagSource]
     size: int
 
@@ -183,21 +184,21 @@ class EvidenceCache:
         _, old = self.entries.popitem(last=False)
         self.size -= old.size
 
-    def save(self, key, owner, epoch, kind, filters, sources):
-        size = sum(len(s.code.encode("utf-8")) for s in sources.values())
+    def save(self, key, owner, epoch, kind, filters, query, sources):
+        size = len(query.encode("utf-8")) + sum(len(s.code.encode("utf-8")) for s in sources.values())
         if size > self.max_bytes:
             raise ApiRequestError("Evidence exceeds cache limit", status=413)
         now = time.monotonic()
         while self.entries and (len(self.entries) >= self.capacity or self.size + size > self.max_bytes
                                 or next(iter(self.entries.values())).expires <= now):
             self._evict()
-        self.entries[key] = Snapshot(now + self.ttl, owner, epoch, kind, filters, sources, size)
+        self.entries[key] = Snapshot(now + self.ttl, owner, epoch, kind, filters, query, sources, size)
         self.size += size
 
-    def lookup(self, owner, epoch, evidence_id):
-        key, _, source_id = evidence_id.partition(".")
+    def lookup(self, owner, epoch, key, source_id=None):
         entry = self.entries.get(key)
         if (not entry or entry.owner != owner or entry.epoch != epoch
-                or entry.expires <= time.monotonic() or source_id not in entry.sources):
+                or entry.expires <= time.monotonic()
+                or (source_id is not None and source_id not in entry.sources)):
             raise ApiRequestError("Evidence unavailable. Run the search again.", status=404)
-        return key, entry, entry.sources[source_id]
+        return entry

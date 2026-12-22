@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 from app import __version__
 from app.access import AccessDenied, Readers, constrain, in_scope
 from app.agent_context import Budget, EvidenceCache, evidence_item, select_context
+from app.agent_verification import verify_answer
 from app.config import AppConfig, ConfigError, load_config
 from app.evidence import supporting_hits
 from app.retrieval.terms import expand_aliases
@@ -181,7 +182,7 @@ class ApiApplication:
                 **({} if self._config.read_access else {"equipment": self._config.equipment.name}),
             }
         if route not in {"/v1/retrieve", "/v1/answer", "/v1/scope", "/v1/cancel", "/v1/ready",
-                         "/v1/context", "/v1/evidence"}:
+                         "/v1/context", "/v1/evidence", "/v1/verify-evidence"}:
             raise ApiRequestError("endpoint not found", status=HTTPStatus.NOT_FOUND)
         if method != "POST":
             raise ApiRequestError(
@@ -214,15 +215,25 @@ class ApiApplication:
         if route == "/v1/evidence":
             _reject_unknown_keys(payload, {"evidence_id"})
             evidence_id = _required_string(payload.get("evidence_id"), "evidence_id")
+            key, _, label = evidence_id.partition(".")
             with self._work.admit(owner, request_id, False) as ticket, ticket.acquire(self._request_lock.lock):
-                key, entry, source = self._evidence.lookup(owner, self._request_lock.epoch, evidence_id)
-                self._check_index_consistency(entry.kind, entry.filters)
-                if self._config.generation_id:
-                    self._probe_storage()
-                if grant and not in_scope(source, entry.filters, entry.kind):
-                    raise ApiRequestError("Outside approved read scope", status=403)
+                entry = self._checked_snapshot(owner, key, label)
+                source = entry.sources[label]
                 return 200, {"status": "SUCCESS", "retrieval_id": key, "scope": scope,
                              "source": evidence_item(source, source.code, key)}
+        if route == "/v1/verify-evidence":
+            _reject_unknown_keys(payload, {"retrieval_id", "answer"})
+            key = _required_string(payload.get("retrieval_id"), "retrieval_id")
+            answer = _required_string(payload.get("answer"), "answer")
+            with self._work.admit(owner, request_id, False) as ticket:
+                with ticket.acquire(self._request_lock.lock):
+                    entry = self._checked_snapshot(owner, key)
+                # CPU-only checks need no publication lock. Recheck before release
+                # in case the entry expired or a new index was published meanwhile.
+                result = verify_answer(key, entry, answer)
+                with ticket.acquire(self._request_lock.lock):
+                    self._checked_snapshot(owner, key)
+                    return 200, {**result, "retrieval_id": key, "scope": scope}
         if route == "/v1/cancel":
             _reject_unknown_keys(payload, {"request_id"})
             self._work.cancel(owner, payload.get("request_id"))
@@ -274,6 +285,15 @@ class ApiApplication:
                     item.pop("file_path", None)
             return HTTPStatus.OK, data
 
+    def _checked_snapshot(self, owner, key, label=None):
+        entry = self._evidence.lookup(owner, self._request_lock.epoch, key, label)
+        self._check_index_consistency(entry.kind, entry.filters)
+        if self._config.generation_id:
+            self._probe_storage()
+        if owner is not None and any(not in_scope(s, entry.filters, entry.kind) for s in entry.sources.values()):
+            raise ApiRequestError("Outside approved read scope", status=403)
+        return entry
+
     def _agent_context(self, payload, kind, filters, top_k, owner, scope, ticket):
         keys = {"max_sources", "max_tokens", "max_chars", "compression"}
         _reject_unknown_keys(payload, keys | {"query", "source_type", "filters", "top_k"})
@@ -298,7 +318,7 @@ class ApiApplication:
         )
         result["scope"] = scope
         if originals:
-            self._evidence.save(result["retrieval_id"], owner, self._request_lock.epoch, kind, filters, originals)
+            self._evidence.save(result["retrieval_id"], owner, self._request_lock.epoch, kind, filters, query, originals)
         return result
 
     @staticmethod
