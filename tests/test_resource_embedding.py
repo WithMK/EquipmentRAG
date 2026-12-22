@@ -16,7 +16,7 @@ from unittest.mock import Mock, patch
 from app.api import ApiApplication
 from app.config import ConfigError, load_config
 from app.document_indexer import IncrementalDocumentIndexer
-from app.embedding.embedding_service import EmbeddingError, LocalEmbeddingService
+from app.embedding.embedding_service import EmbeddingError, LocalEmbeddingService, _gpu_lease
 from app.indexer import IncrementalSourceIndexer
 from app.ingestion import IngestionError, IngestionWorker
 from deploy import launcher
@@ -54,6 +54,13 @@ class ResourceTests(unittest.TestCase):
             "sentence_transformers": SimpleNamespace(SentenceTransformer=self.factory),
         }))
 
+    def tearDown(self):
+        # POSIX can unlink an open file, so check ownership before removing
+        # the fixture on both platforms.
+        lease = _gpu_lease(0)
+        self.assertIsNotNone(lease, "Service retained the CUDA lease after the test")
+        lease.close()
+
     def test_search_index_and_concurrent_requests_share_one_encoder(self):
         cfg = replace(self.cfg, embedding=self.gpu)
         api = ApiApplication(cfg)
@@ -88,8 +95,16 @@ class ResourceTests(unittest.TestCase):
 
     def test_oom_retries_preserve_order_and_stick_to_reduced_batch(self):
         service = LocalEmbeddingService(self.gpu)
-        self.encoder.side_effect = [FakeOOM(), RuntimeError("CUDA out of memory"),
-                                    [[1], [2], [3], [4]], [[5]]]
+        # Raise fresh errors. A mock storing exception instances also stores
+        # their tracebacks, keeping the service and its OS lock alive.
+        def encode(texts, batch_size, **options):
+            if batch_size == 4:
+                raise FakeOOM()
+            if batch_size == 2:
+                raise RuntimeError("CUDA out of memory")
+            return [[ord(text) - ord("a") + 1] for text in texts]
+
+        self.encoder.side_effect = encode
         self.assertEqual(service.embed_documents(["a","b","c","d"]), [[1], [2], [3], [4]])
         self.assertEqual(service.embed_query("e"), [5])
         self.assertEqual([c.kwargs["batch_size"] for c in self.encoder.call_args_list], [4, 2, 1, 1])
@@ -97,7 +112,7 @@ class ResourceTests(unittest.TestCase):
         self.factory.assert_called_once()
 
     def test_single_query_oom_falls_back_once_and_no_cuda_returns_to_service(self):
-        self.encoder.side_effect = [FakeOOM(), [[3]], [[4]]]
+        self.encoder.side_effect = [FakeOOM, [[3]], [[4]]]
         service = LocalEmbeddingService(self.gpu)
         self.assertEqual(service.embed_query("a"), [3])
         self.assertEqual(service.embed_query("b"), [4])
@@ -107,7 +122,7 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(service.info.device, "cpu")
 
     def test_oom_loading_and_disabled_fallback(self):
-        self.factory.side_effect = [FakeOOM(), FakeOOM(), self.model]
+        self.factory.side_effect = [FakeOOM, FakeOOM, self.model]
         service = LocalEmbeddingService(replace(self.gpu, cpu_fallback=False))
         with self.assertRaisesRegex(EmbeddingError, "disabled"):
             service.load()
@@ -126,7 +141,7 @@ class ResourceTests(unittest.TestCase):
 
     def test_allocator_failure_cannot_bypass_limit_on_retry(self):
         service = LocalEmbeddingService(self.gpu)
-        self.cuda.set_per_process_memory_fraction.side_effect = [RuntimeError("allocator"), None]
+        self.cuda.set_per_process_memory_fraction.side_effect = [RuntimeError, None]
         self.cuda.memory.get_per_process_memory_fraction.return_value = .125
         with self.assertRaises(EmbeddingError):
             service.load()
@@ -136,7 +151,7 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(service.resource_status()["effective_limit_mib"], 4096)
 
     def test_allocator_oom_releases_lock_for_the_next_service(self):
-        self.cuda.set_per_process_memory_fraction.side_effect = [FakeOOM(), None]
+        self.cuda.set_per_process_memory_fraction.side_effect = [FakeOOM, None]
         service = LocalEmbeddingService(self.gpu)
         self.assertEqual(service.info.device, "cpu")
         self.assertEqual(LocalEmbeddingService(self.gpu).info.device, "cuda:0")
