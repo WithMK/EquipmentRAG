@@ -430,6 +430,17 @@ class RagService:
         ) = None,
     ) -> tuple[RagSource, ...]:
         """Retrieve traceable evidence without calling the configured LLM."""
+        sources, _ = self.retrieve_with_status(
+            query, top_k=top_k, filters=filters, _for_answer=_for_answer, by_unit=False
+        )
+        return sources
+
+    def retrieve_with_status(
+        self, query: str, *, top_k: int | None = None,
+        filters: CodeSearchFilters | DocumentSearchFilters | UnifiedSearchFilters | None = None,
+        _for_answer: bool = False, by_unit: bool = True,
+    ) -> tuple[tuple[RagSource, ...], str | None]:
+        """Preserve a scoped hold reason without returning suppressed sources."""
 
         normalized_query = _validate_question(query)
         _validate_options(top_k, 0.1, None)
@@ -501,12 +512,16 @@ class RagService:
                 for s in sources if in_scope(s, filters, self._source_type)
             )
             if not _for_answer:
-                sources = supporting_hits(expand_aliases(normalized_query, self._config.search.term_aliases), sources)
+                relevant = supporting_hits(expand_aliases(normalized_query, self._config.search.term_aliases), sources)
+                if sources and not relevant:
+                    return (), "insufficient_evidence"
+                sources = relevant
         selected = _select_sources(normalized_query, sources, limit, mixed=self._source_type == "all")
         if self._config.read_access and not _for_answer:
-            if context_issue(selected) or not alarm_hits(normalized_query, selected):
-                return ()
-        return selected
+            issue = context_issue(selected, by_unit=by_unit)
+            if issue or (selected and not alarm_hits(normalized_query, selected)):
+                return (), issue or "insufficient_evidence"
+        return selected, None
 
     def _persistent_hybrid_sources(
         self,

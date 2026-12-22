@@ -1,5 +1,7 @@
 # EquipmentRAG
 
+[Agent 근거 검색과 MCP 연동](docs/AGENT_MCP.md)에서 문서·코드 선별, 원문 재조회, Windows 실행 예제를 확인할 수 있습니다.
+
 [Windows 공통 실행기](docs/WINDOWS_LAUNCHER.md)로 PC별 설정과 문서·DB를 소스 밖에 두고 같은 BAT 파일로 로컬 UI와 자동 색인을 실행할 수 있습니다.
 
 Windows 폐쇄망에서 C# 설비 제어 Source와 기술 문서를 색인하고 로컬 LLM으로

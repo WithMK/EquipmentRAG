@@ -1,0 +1,3 @@
+# Optional stdio adapter. No vector DB, embedding or model packages needed here.
+mcp>=1.26,<2
+httpx>=0.27,<1

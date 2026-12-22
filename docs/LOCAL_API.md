@@ -1,5 +1,7 @@
 # EquipmentRAG Local API
 
+[Agent 근거 검색과 MCP 연동](AGENT_MCP.md)에서 문서·코드 선별, 원문 재조회, Windows 실행 예제를 확인할 수 있습니다.
+
 Phase 18 API는 Context Orchestrator나 사내 도구가 EquipmentRAG 검색과 답변 기능을
 JSON으로 호출할 수 있게 합니다. 외부 Web Framework를 추가하지 않으며 Python 표준
 라이브러리만 사용합니다.
