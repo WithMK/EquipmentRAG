@@ -27,7 +27,7 @@ class DomainIntegrationTests(unittest.TestCase):
         (root / "code/Loader.cs").write_text(
             "namespace Lab;\npublic class PreAlign\n{\n"
             "    public bool CheckVacuum(bool value)\n    {\n"
-            "        // E-731 진공 감지 실패 협의 구현\n        return value;\n    }\n}\n", encoding="utf8")
+            "        // E-731 진공 감지 실패 협의 반영\n        return value;\n    }\n}\n", encoding="utf8")
 
         def add(name, body, hints):
             path = root / "docs" / (name + ".md")
@@ -35,13 +35,13 @@ class DomainIntegrationTests(unittest.TestCase):
             Path(str(path) + ".metadata.yaml").write_text("project: lab\n" + hints, encoding="utf8")
 
         add("01_Work/team/decision", "발신자: 모의담당\n보고일: 2026-12-01\n"
-            "PreAlign 협의 삭제 사유 PreHeating 변경 요청 진공 감지 실패 E-731",
+            "PreAlign 협의 결과 PreHeating 삭제 사유는 히팅 통합. 변경 요청 진공 감지 실패 E-731 합의",
             "revision: note\ndocument_type: meeting\n")
         for version, status, count in (("v2.8", "obsolete", "old"), ("v2.9", "active", "current"),
                                        ("v3.0", "review", "draft")):
             add("02_Equipment/Sequence_" + version,
-                f"PreAlign 4분할 제품 공급 이송 시퀀스 개정 변경 {count}\n"
-                "PreHeating 삭제 진공 감지 실패 E-731", "document_id: seq\ndocument_status: " + status + "\n")
+                f"PreAlign 4분할 제품 4개 동시 공급, Table로 1개씩 이송. 시퀀스 개정 변경 {count}\n"
+                "PreHeating 삭제 진공 감지 실패 E-731 반영", "document_id: seq\ndocument_status: " + status + "\n")
         add("02_Equipment/Motor", "형번: TK-A12\n설비 장착된 모터 사양",
             "revision: r3\ndocument_status: active\n")
         for model in ("TK-A12", "TK-A12-P"):
@@ -89,17 +89,27 @@ read_access:
 
     def test_representative_questions(self):
         for question, domains in (
-            ("4분할 제품을 PreAlign에서 어떻게 이송하나?", ["equipment"]),
-            ("PreHeating 삭제 사유는?", ["work", "equipment"]),
-            ("현재 장착된 모터의 정격 토크는?", ["equipment", "reference"]),
-            ("진공 감지 실패 시 실제 SW 구현은?", ["code", "equipment"]),
-            ("PreAlign 협의 내용이 구현에 반영됐나?", ["work", "equipment", "code"]),
-            ("전 개정 대비 변경 내용", ["equipment", "work"]),
+            ("4분할 제품을 PreAlign에서 Table로 몇 개씩 이송하나?", ["equipment"]),
+            ("PreHeating을 왜 삭제했나?", ["work", "equipment"]),
+            ("현재 장착된 모터의 허용 토크는 얼마인가?", ["equipment", "reference"]),
+            ("진공 감지 실패 시 실제 SW는 어떻게 처리하나?", ["code", "equipment"]),
+            ("협력업체와 합의한 사항이 반영됐나?", ["work", "equipment", "code"]),
+            ("전 개정 대비 무엇이 바뀌었나?", ["equipment", "work"]),
         ):
             with self.subTest(question=question):
                 data = self.search(question, top_k=len(domains), max_sources=len(domains))
                 self.assertEqual([s["domain"] for s in data["sources"]], domains)
                 self.assertFalse(data["policy"]["warnings"])
+                for source in data["sources"]:
+                    if source["domain"] == "work":
+                        self.assertEqual(source["created_date"], "2026-12-01")
+                    elif source["domain"] == "equipment" and source["document_id"] == "seq":
+                        self.assertEqual(source["revision"], "v2.9")
+                        self.assertIn("4개 동시 공급, Table로 1개씩 이송", source["text"])
+                    elif source["domain"] == "reference":
+                        self.assertEqual(source["model_number"], "TK-A12")
+                    elif source["domain"] == "code":
+                        self.assertIn("CheckVacuum", source["code"])
                 self.assertNotIn("TK-A12-P", str(data))
                 self.assertNotIn("draft", str(data))
                 self.assertNotIn("old", str(data))

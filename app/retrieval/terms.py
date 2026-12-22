@@ -68,8 +68,17 @@ def expand_aliases(query: str, aliases: Aliases) -> str:
     return " ".join([query, *list(additions)[:32]])
 
 
+def _domain_terms(query: str) -> list[str]:
+    # Restore nouns in inflected questions for both FTS and the evidence filter.
+    # Never treat a discussion (협의) as proof of a decision (합의).
+    terms = re.findall(r"(합의|협의|반영)(?=한|했|된|됐|되었|하였|하는|되나|되었나)", query)
+    if "개정" in query and re.search(r"바뀌|바뀐|바뀔|달라졌|달라진", query):
+        terms.append("변경")
+    return terms
+
+
 def query_terms(query: str) -> set[str]:
-    return {w for w in words(query) if len(w) >= 2 and w not in _GENERIC}
+    return {w for w in words(query) if len(w) >= 2 and w not in _GENERIC} | set(_domain_terms(query))
 
 
 def fts_terms(query: str) -> list[str]:
@@ -78,6 +87,7 @@ def fts_terms(query: str) -> list[str]:
     if tokens:
         # Avoid a flood of generic "alarm" or "check" hits displacing the ID.
         return list(dict.fromkeys(tokens))[:96]
+    tokens.extend(_domain_terms(query))
     for identifier in _QUALIFIED.findall(query):
         tokens.append(identifier.replace("-", "").replace(".", "").casefold())
         if "." in identifier:
