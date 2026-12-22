@@ -13,7 +13,7 @@ from typing import Protocol
 
 from app.config import AppConfig, ConfigError, load_config
 from app.access import in_scope
-from app.knowledge import DOMAINS, policy_warnings, preferences, rank_sources
+from app.knowledge import DOMAINS, axis_installation, part_axes, policy_warnings, preferences, rank_sources
 from app.evidence import HOLDS, alarm_hits, answer_issue, context_issue, supporting_hits
 from app.embedding.embedding_service import LocalEmbeddingService
 from app.llm.base import ChatMessage, LlmClient, LlmError, LlmResponse, LlmUsage
@@ -388,7 +388,10 @@ class RagService:
                 finish_reason="no_context",
             )
 
-        if self._config.read_access:
+        if part_axes(normalized_question):
+            # A separate retrieval_query must not substitute another axis.
+            sources = rank_sources(normalized_question, sources)
+        elif self._config.read_access:
             sources = supporting_hits(expand_aliases(normalized_question, self._config.search.term_aliases), sources)
         else:
             sources = alarm_hits(normalized_question, sources)
@@ -550,12 +553,14 @@ class RagService:
                 replace(s, file_path="", relative_path=s.file_name if s.source_type == "document" else s.relative_path)
                 for s in sources if in_scope(s, filters, self._source_type)
             )
-            if not _for_answer:
+            if not _for_answer and not part_axes(normalized_query):
                 relevant = supporting_hits(expand_aliases(normalized_query, self._config.search.term_aliases), sources)
                 if sources and not relevant:
                     return (), "insufficient_evidence"
                 sources = relevant
-        sources = rank_sources(normalized_query, sources)
+        explicit_edition = (isinstance(filters, DocumentSearchFilters) and filters.document_id
+                            and filters.revision and filters.is_latest is not True)
+        sources = rank_sources(normalized_query, sources, history=bool(explicit_edition))
         selected = _select_sources(normalized_query, sources, limit, mixed=self._source_type == "all")
         if self._config.read_access and not _for_answer:
             issue = context_issue(selected, by_unit=by_unit)
@@ -634,7 +639,25 @@ class RagService:
                 limit,
                 filters=metadata_filters(effective, source_type=self._source_type),
             )
-        return tuple(_source_from_lexical(match) for match in matches)
+        sources = tuple(_source_from_lexical(match) for match in matches)
+        if (self._source_type == "code" or not part_axes(query)
+                or "reference" not in preferences(query)):
+            return sources
+
+        # A manual need not name the machine's local axis. Search once by the
+        # installed part number, retaining every caller and reader restriction.
+        scope = document_filter if self._source_type == "all" else effective
+        if scope.domain and scope.domain != "reference":
+            return sources
+        rows = axis_installation(query, sources)
+        if not rows:
+            return sources
+        manual_scope = replace(scope, domain="reference")
+        extra = self._lexical_store.search(
+            rows[0].model_number, limit, filters=metadata_filters(manual_scope, source_type="document"),
+        )
+        seen = {s.record_id for s in sources if s.source_type == "document"}
+        return sources + tuple(_source_from_lexical(m) for m in extra if m.id not in seen)
 
     def _search_exact(
         self,
@@ -1166,6 +1189,7 @@ def _format_context_source(source: RagSource) -> str:
                 f"Score: {source.score:.6f}",
                 f"File: {source.file_name}",
                 f"Domain: {source.domain or 'unclassified'}",
+                f"Unit: {source.unit}",
                 f"Manufacturer / model: {source.manufacturer} {source.model_number}",
                 f"Author / date: {source.author} {source.created_date}",
                 f"Type: {source.document_type or 'Unknown'}",

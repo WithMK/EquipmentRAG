@@ -4,8 +4,11 @@ from collections.abc import Sequence
 
 Aliases = Sequence[tuple[str, tuple[str, ...]]]
 # ASCII boundaries allow Korean particles directly after an alarm or C# name.
+_AXIS = re.compile(
+    r"(?<![A-Za-z0-9_.-])AX[-_]?([0-9]{1,8})(?![A-Za-z0-9_-]|\.[A-Za-z0-9])", re.ASCII | re.I,
+)
 ALARM = re.compile(
-    r"(?<![A-Za-z0-9_-])([A-Za-z]{1,8}-[0-9]{1,8}|(?:E|W|ALM|ERR)_?[0-9]{3,8})(?![A-Za-z0-9_-])",
+    r"(?<![A-Za-z0-9_-])((?!AX-)[A-Za-z]{1,8}-[0-9]{1,8}|(?:E|W|ALM|ERR)_?[0-9]{3,8})(?![A-Za-z0-9_-])",
     re.ASCII | re.I,
 )
 _WORD = re.compile(r"[A-Za-z0-9_]+|[가-힣]+")
@@ -17,11 +20,21 @@ _PARTICLE = re.compile(
 _GENERIC = frozenset("알려줘 설명해 주세요 무엇 문서 관련 코드 어떤 확인 기록 경우 발생 조건 방법 알려주세요".split())
 
 
+def axes(text: str) -> set[str]:
+    """Preserve leading zeros and never infer an axis from a model suffix."""
+    return {"AX" + digits for digits in _AXIS.findall(text)}
+
+
+def normalize_axes(text: str) -> str:
+    return _AXIS.sub(lambda m: "AX" + m[1], text)
+
+
 def alarms(text: str) -> set[str]:
     return {item.upper().replace("-", "").replace("_", "") for item in ALARM.findall(text)}
 
 
 def exact_terms(query: str) -> tuple[str, ...]:
+    query = normalize_axes(query)
     values = list(ALARM.findall(query))
     for token in _QUALIFIED.findall(query):
         if any(c.isdigit() for c in token):
@@ -40,8 +53,15 @@ def exact_terms(query: str) -> tuple[str, ...]:
 def exact_hit(terms: Sequence[str], text: str) -> bool:
     """Chroma $contains is a candidate generator, not a boundary check."""
     for term in terms:
-        if ALARM.fullmatch(term):
+        if _AXIS.fullmatch(term):
+            if axes(term) & axes(text):
+                return True
+        elif ALARM.fullmatch(term):
             if alarms(term) & alarms(text):
+                return True
+        elif "-" in term and any(c.isdigit() for c in term):
+            pattern = r"(?<![A-Za-z0-9_.-])" + re.escape(term) + r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
+            if re.search(pattern, text, re.ASCII | re.I):
                 return True
         elif re.search(r"(?<![A-Za-z0-9_])" + re.escape(term) + r"(?![A-Za-z0-9_])", text):
             return True
@@ -83,6 +103,7 @@ def query_terms(query: str) -> set[str]:
 
 def fts_terms(query: str) -> list[str]:
     """Emit bounded literal terms, never user-supplied MATCH syntax."""
+    query = normalize_axes(query)
     tokens = [value.casefold().replace("-", "") for value in ALARM.findall(query)]
     if tokens:
         # Avoid a flood of generic "alarm" or "check" hits displacing the ID.

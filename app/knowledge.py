@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 import re
 
-from app.retrieval.terms import exact_hit, exact_terms, query_terms, words
+from app.retrieval.terms import alarms, axes, exact_hit, exact_terms, query_terms, words
 
 FOLDERS = {"01_work": "work", "02_equipment": "equipment", "03_reference": "reference"}
 DOMAINS = frozenset(FOLDERS.values())
@@ -103,7 +103,22 @@ def requested_models(query):
             and not re.fullmatch(r"(?:v|rev|r)\d+(?:\.\d+)+", m, re.I)}
 
 
+_PART_ID = re.compile(r"형번|품번|모델명|제조사")
+_PART_SPEC = re.compile(r"사양|정격|토크|출력|용량|전압|전류|회전수|매뉴얼|카탈로그|데이터시트")
+
+
+def part_axes(query):
+    """Restrict the installation join to explicit, single-purpose equipment questions."""
+    if not (_PART_ID.search(query) or _PART_SPEC.search(query)):
+        return set()
+    if _WORK.search(query) or _CODE.search(query) or alarms(query):
+        return set()
+    return axes(query)
+
+
 def preferences(query):
+    if part_axes(query):
+        return ("equipment", "reference") if _PART_SPEC.search(query) else ("equipment",)
     if _WORK.search(query) and (_CODE.search(query) or "반영" in query):
         return ("work", "equipment", "code")
     if _WORK.search(query):
@@ -120,7 +135,7 @@ def preferences(query):
 
 
 def source_text(source):
-    return " ".join((source.file_name, source.section, source.unit, source.class_name,
+    return " ".join((source.file_name, source.section, source.subsection, source.unit, source.class_name,
                      source.method_name, source.manufacturer, source.model_number, source.code))
 
 
@@ -145,8 +160,51 @@ def installed_references(sources):
             and (not vendors or s.manufacturer.casefold() in vendors)]
 
 
-def rank_sources(query, sources):
+def axis_installation(query, sources, *, history=False):
+    """Resolve a single axis before top-k truncation or model-specific filtering."""
+    requested = part_axes(query)
+    if len(requested) != 1:
+        return ()
+    rows = []
+    for source in sources:
+        if source.domain != "equipment" or source.source_type != "document":
+            continue
+        found = axes(" ".join((source.unit, source.section, source.subsection, source.code)))
+        if not requested & found:
+            continue
+        if not history and (not source.is_latest or source.document_status != "active"):
+            continue
+        if found != requested or not source.revision or not source.model_number:
+            return ()
+        rows.append(source)
+    models = {s.model_number.upper() for s in rows}
+    expected = requested_models(query)
+    vendors = {s.manufacturer.casefold() for s in rows if s.manufacturer}
+    if (len(models) != 1 or len(vendors) > 1 or len({(s.equipment, s.project) for s in rows}) != 1
+            or (expected and expected != models)):
+        return ()
+    return tuple(rows)
+
+
+def _axis_evidence(query, sources, history):
+    rows = axis_installation(query, sources, history=history)
+    if not rows or history or not _PART_SPEC.search(query):
+        return rows
+    # A catalog alone cannot establish what is installed. Preserve one slot
+    # for the exact manual even when several chunks describe the installation.
+    catalog = [s for s in sources if s.domain == "reference" and s.model_number and s.revision
+               and s.document_status == "active" and s.is_latest
+               and (s.equipment, s.project) == (rows[0].equipment, rows[0].project)]
+    manual = installed_references([*rows, *catalog]) or []
+    if len({s.manufacturer.casefold() for s in manual if s.manufacturer}) > 1:
+        return rows
+    return rows[:1] + tuple(manual) + rows[1:]
+
+
+def rank_sources(query, sources, *, history=False):
     """Preserve retrieval order inside tiers. Promote at most one hit per requested domain."""
+    if part_axes(query):
+        return _axis_evidence(query, sources, history)
     order = preferences(query)
     if not order or not any(s.domain in DOMAINS for s in sources):
         return sources
@@ -190,7 +248,13 @@ def policy_warnings(query, sources, build="", commit=""):
         warnings.append("DEPLOYMENT_UNCONFIRMED")
     if any(not code or sha.lower() != commit.lower() for sha in _COMMIT.findall(query)):
         warnings.append("COMMIT_UNCONFIRMED")
-    if _MOUNTED.search(query) and _PART.search(query):
+    if part_axes(query):
+        evidence = _axis_evidence(query, sources, False)
+        if not evidence:
+            warnings.append("INSTALLED_MODEL_UNCONFIRMED")
+        elif _PART_SPEC.search(query) and not any(s.domain == "reference" for s in evidence):
+            warnings.append("MATCHING_REFERENCE_MISSING")
+    elif _MOUNTED.search(query) and _PART.search(query):
         references = installed_references(sources)
         if references is None:
             warnings.append("INSTALLED_MODEL_UNCONFIRMED")

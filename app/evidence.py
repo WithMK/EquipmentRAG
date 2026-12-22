@@ -2,8 +2,8 @@
 
 import re
 
-from app.knowledge import policy_warnings
-from app.retrieval.terms import ALARM, alarms, query_terms, words
+from app.knowledge import part_axes, policy_warnings, requested_models
+from app.retrieval.terms import ALARM, alarms, axes, query_terms, words
 
 HOLDS = {
     "deployment_unconfirmed": "배포 빌드와 코드의 대응 관계를 확인할 수 없습니다. 색인한 소스를 참고하세요.",
@@ -135,6 +135,12 @@ def answer_issue(content, finish, sources, *, strict=False, question="", build="
         if strict and not refs:
             return "missing_citation"
         evidence = [by_id[key] for key in refs]
+        if part_axes(question):
+            if axes(claim) - axes(question):
+                return "unsupported_claim"
+            bound = {s.model_number.upper() for s in cited if s.source_id in refs and s.model_number}
+            if requested_models(claim) - bound:
+                return "unsupported_claim"
         if alarms(claim) - set().union(*(alarms(text) for text in evidence)):
             return "unsupported_claim"
         # Compare the unit and boundary together, without converting values.
