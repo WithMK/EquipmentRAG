@@ -1,6 +1,8 @@
 # EquipmentRAG
 
-[Phase 7.1 GPU와 토큰 관리](docs/PHASE71_RESOURCES.md)에서 Qwen 27B 32K와 BGE-M3 6 GiB를 같은 GPU에 배치하는 설정과 검증 절차를 확인할 수 있습니다.
+[Phase 7.2 KURE 리랭커](docs/PHASE72_KURE.md)에서 Base GPU 기본값, Nano 전환과 실제 모델 시험 방법을 확인할 수 있습니다. BGE-M3와 선택한 리랭커가 6 GiB를 공유합니다. 신규 설정으로 검색하려면 선택한 KURE 폴더를 준비하거나 `search.reranker`를 `"off"`로 지정하세요.
+
+[Phase 7.1 GPU와 토큰 관리](docs/PHASE71_RESOURCES.md)에서 Qwen 27B 32K 서버 설정과 GPU 운영 절차를 확인할 수 있습니다.
 
 [Phase 7 검색·근거 평가](docs/PHASE7_QUALITY.md)에서 검색 방식 비교, 압축 후 필수 근거 확인, 답변 인용 검사와 회귀 평가를 실행할 수 있습니다.
 
@@ -541,7 +543,7 @@ python -m app chat `
 
 ## Phase 16: Hybrid Search와 선택적 Reranker
 
-기본 `semantic` 모드는 기존 벡터 검색 순위를 그대로 사용합니다. `hybrid` 모드에서
+리랭커를 끈 `semantic` 모드는 기존 벡터 검색 순위를 그대로 사용합니다. `hybrid` 모드에서
 `sqlite_fts5` Backend를 선택하면 다음 세 검색 채널을 서로 독립적으로 실행한 뒤
 RRF(Reciprocal Rank Fusion)로 병합합니다.
 
@@ -564,9 +566,9 @@ search:
   lexical_backend: sqlite_fts5
   lexical_path: ./data/lexical/equipment_fts.db
   rrf_k: 60
-  reranker_model_path: null
+  reranker: base
   reranker_weight: 0.5
-  reranker_device: null
+  reranker_device: cuda:0
 ```
 
 SQLite FTS5 Index는 별도 서버나 `rank_bm25` 메모리 재구축 없이 코드·문서 증분

@@ -16,7 +16,8 @@ from unittest.mock import Mock, patch
 from app.api import ApiApplication
 from app.config import ConfigError, load_config
 from app.document_indexer import IncrementalDocumentIndexer
-from app.embedding.embedding_service import EmbeddingError, LocalEmbeddingService, _gpu_lease
+from app.embedding.embedding_service import EmbeddingError, LocalEmbeddingService
+from app.model_runtime import _gpu_lease
 from app.indexer import IncrementalSourceIndexer
 from app.ingestion import IngestionError, IngestionWorker
 from deploy import launcher
@@ -30,14 +31,14 @@ class FakeOOM(RuntimeError):
     pass
 
 
-class ResourceTests(unittest.TestCase):
+class ResourceFixture(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.cfg = _config(self.root)
         self.cfg.embedding.model_path.mkdir()
         self.gpu = replace(load_config(PROFILE).embedding, model_path=self.cfg.embedding.model_path)
-        self.enterContext(patch("app.embedding.embedding_service.tempfile.gettempdir", return_value=str(self.root)))
-        self.enterContext(patch("app.embedding.embedding_service._cuda_limits", {}))
+        self.enterContext(patch("app.model_runtime.tempfile.gettempdir", return_value=str(self.root)))
+        self.enterContext(patch("app.model_runtime._cuda_limits", {}))
         self.cuda = SimpleNamespace(
             memory=SimpleNamespace(get_per_process_memory_fraction=Mock(return_value=1.0)),
             is_available=Mock(return_value=True), OutOfMemoryError=FakeOOM, empty_cache=Mock(),
@@ -61,6 +62,8 @@ class ResourceTests(unittest.TestCase):
         self.assertIsNotNone(lease, "Service retained the CUDA lease after the test")
         lease.close()
 
+
+class ResourceTests(ResourceFixture):
     def test_search_index_and_concurrent_requests_share_one_encoder(self):
         cfg = replace(self.cfg, embedding=self.gpu)
         api = ApiApplication(cfg)
@@ -86,7 +89,7 @@ class ResourceTests(unittest.TestCase):
             futures = [pool.submit(s.embed_query, "진공") for s in models]
             self.assertEqual([f.result() for f in futures], [[1.0]] * 6)
         self.factory.assert_called_once_with(str(self.gpu.model_path), device="cuda:0",
-                                             local_files_only=True, model_kwargs={"torch_dtype": "fp16"})
+                                             local_files_only=True, model_kwargs={"dtype": "fp16"})
         self.cuda.set_per_process_memory_fraction.assert_called_once_with(6144/32768, 0)
         data = api.dispatch("GET", "/v1/resources")[1]["embedding"]
         self.assertEqual((data["free_mib"], data["peak_reserved_mib"]), (8000, 2200))
@@ -158,7 +161,7 @@ class ResourceTests(unittest.TestCase):
 
     def test_managed_process_lock_is_released_by_os(self):
         command = [sys.executable, "-c", (
-            "from app.embedding.embedding_service import _gpu_lease; import tempfile,sys; "
+            "from app.model_runtime import _gpu_lease; import tempfile,sys; "
             "tempfile.tempdir=sys.argv[1]; stream=_gpu_lease(0); print(bool(stream))"
         ), str(self.root)]
         service = LocalEmbeddingService(self.gpu)
@@ -189,7 +192,8 @@ class ResourceTests(unittest.TestCase):
         path.write_text(raw, encoding="utf8")
         launcher.configure(self.root)
         self.assertEqual(launcher.CFG.llm.context_tokens, 32768)
-        self.assertEqual(launcher.CFG.search.reranker_device, "cpu")
+        self.assertEqual(launcher.CFG.search.reranker_device, "cuda:0")
+        self.assertEqual(launcher.CFG.search.reranker, "base")
         with patch.dict(sys.modules, {"msvcrt": Mock()}), patch.object(launcher, "run_server") as run, \
                 patch.object(launcher.subprocess, "Popen") as spawn:
             launcher.serve()

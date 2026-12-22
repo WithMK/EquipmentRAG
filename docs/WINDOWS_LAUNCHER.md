@@ -15,6 +15,7 @@ RagRuntime/
   config/runtime.yaml       이 PC의 설정
   documents/                자동 등록할 파일
   models/bge-m3/            Sentence Transformers 모델
+  models/KURE-Reranker-base/ 기본 리랭커. Nano 사용 시 KURE-Reranker-nano 폴더 준비
   models/ollama/            Ollama 모델 저장소 (blobs, manifests)
 ```
 
@@ -31,7 +32,7 @@ if (!(Test-Path config\runtime.yaml)) {
 }
 ```
 
-폐쇄망에서는 [오프라인 반입 절차](OPERATIONS_R4.md)에 따라 승인된 소스, wheel과 모델을 준비합니다. Ollama 실행 파일은 기본 사용자 설치 위치 또는 PATH에서 찾습니다. 예시 설정의 모델은 BGE-M3와 qwen2.5:7b입니다. 두 모델은 별도 배치해야 하며 실행기가 다운로드하지 않습니다.
+폐쇄망에서는 [오프라인 반입 절차](OPERATIONS_R4.md)에 따라 승인된 소스, wheel과 모델을 준비합니다. Ollama 실행 파일은 기본 사용자 설치 위치 또는 PATH에서 찾습니다. 예시 설정의 모델은 BGE-M3, KURE-Reranker-base와 qwen2.5:7b입니다. 모델은 별도로 배치합니다. [리랭커 선택과 확인 방법](PHASE72_KURE.md)을 참고하세요.
 
 각 PC의 runtime.yaml에서 equipment.name과 launcher.project, launcher.namespace를 지정합니다. namespace는 이 폴더 감시 전용으로 예약하고 최초 등록 후 변경하지 마세요. 문서와 색인, 모델 경로는 실행 폴더 기준입니다. 일반 폴더 스캔용 document.source_paths와 관리형 documents는 구분합니다.
 

@@ -15,7 +15,7 @@ from app.access import AccessDenied, Readers, constrain
 from app.agent_context import Budget
 from app.api import ApiApplication, build_json_filters
 from app.baseline import save_baseline
-from app.config import load_config
+from app.config import RERANKERS, load_config
 from app.embedding.embedding_service import LocalEmbeddingService
 from app.evaluation import EvaluationError, contains_text, dataset_digest, search_settings
 from app.llm.base import ChatMessage, LlmError
@@ -60,7 +60,7 @@ class _MeasuredApp(ApiApplication):
 def _profile(config, mode):
     search = config.search
     if mode != "configured":
-        if mode == "reranked" and not search.reranker_model_path:
+        if mode == "reranked" and not (search.reranker_model_path and search.reranker_weight):
             raise EvaluationError("reranked requires a configured local reranker")
         if mode in ("hybrid", "reranked", "lexical") and search.lexical_backend != "sqlite_fts5":
             raise EvaluationError(f"{mode} requires lexical_backend=sqlite_fts5")
@@ -80,15 +80,11 @@ def _close_reader(reader):
 
 
 def _application(config, mode, stack, embedding):
-    # Share one reranker across document/code/all cases for this search profile.
     search = config.search
-    store = reranker = None
+    store = None
     if search.mode == "hybrid" and search.lexical_backend == "sqlite_fts5":
         store = SQLiteFtsStore(search.lexical_path)
         stack.callback(store.close)
-    if search.reranker_model_path:
-        reranker = LocalCrossEncoderReranker(search.reranker_model_path, device=search.reranker_device,
-                                             batch_size=config.embedding.batch_size)
     readers = {}
     service = _LexicalService if mode == "lexical" else RagService
 
@@ -100,7 +96,7 @@ def _application(config, mode, stack, embedding):
                     readers[source] = reader(cfg, embedding=embedding)
                     stack.callback(_close_reader, readers[source])
                 args[source + "_search"] = readers[source]
-        return service(cfg, source_type=kind, lexical_store=store, reranker=reranker, **args)
+        return service(cfg, source_type=kind, lexical_store=store, **args)
 
     return _MeasuredApp(config, service_factory=factory)
 
@@ -248,12 +244,16 @@ def run(config, path, *, modes=("configured",), budget=Budget(), top_k=5, reader
     if answers:
         report["answer_tokens"] = answer_tokens
     previous = _previous(baseline, report, modes, cases, top_k)
-    # Keep the lazy model alive while individual Chroma/FTS readers are closed.
+    # Retain lazy models across modes as individual Chroma/FTS readers are closed.
     embedding = LocalEmbeddingService.shared(config.embedding)
+    reranker = LocalCrossEncoderReranker.shared(config)
     for mode, cfg in profiles.items():
         profile = _run_profile(cfg, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding)
-        if config.embedding.vram_limit_mib and embedding.is_loaded and mode != "lexical":
+        if (embedding.is_loaded and mode != "lexical"
+                and (config.embedding.vram_limit_mib or cfg.search.reranker_model_path)):
             profile["embedding"] = embedding.resource_status()
+        if reranker and cfg.search.reranker_model_path:
+            profile["reranker"] = reranker.resource_status()
         if mode in previous:
             try:
                 profile["comparison"] = compare(previous[mode], profile["cases"])
@@ -266,6 +266,7 @@ def run(config, path, *, modes=("configured",), budget=Budget(), top_k=5, reader
 def add_arguments(parser):
     parser.add_argument("--config", default="config/config.yaml")
     parser.add_argument("--dataset", required=True)
+    parser.add_argument("--reranker", choices=RERANKERS)
     parser.add_argument("--modes", nargs="+", choices=MODES, default=["configured"])
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--max-tokens", type=int, default=Budget.max_tokens)
@@ -299,7 +300,7 @@ def command(args):
         raise EvaluationError("--fail-on-regression needs --baseline")
     if args.min_answer_pass_rate is not None and not args.answers:
         raise EvaluationError("--min-answer-pass-rate needs --answers")
-    config = load_config(args.config)
+    config = load_config(args.config, reranker=args.reranker)
     budget = Budget(max_sources=args.max_sources, max_tokens=args.max_tokens, max_chars=args.max_chars,
                     compression=not args.no_compression)
     report = run(config, Path(args.dataset), modes=args.modes, budget=budget, top_k=args.top_k,

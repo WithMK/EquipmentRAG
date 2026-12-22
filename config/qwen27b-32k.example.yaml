@@ -75,9 +75,12 @@ search:
   rrf_k: 60
   # Optional site vocabulary, e.g. {VAC: [진공, vacuum], 원점: [home]}
   term_aliases: {}
-  reranker_model_path: null
+  # base (batch 2), nano (batch 8), or "off". Restart after changes.
+  reranker: base
+  reranker_precision: bfloat16
+  reranker_cpu_fallback: true
   reranker_weight: 0.5
-  reranker_device: cpu
+  reranker_device: cuda:0
 
 llm:
   # Existing single-slot llama-server with --alias Qwen3.8-27B -c 32768 -np 1

@@ -24,6 +24,7 @@ from app.agent_verification import verify_answer
 from app.config import AppConfig, ConfigError, load_config
 from app.evidence import supporting_hits
 from app.retrieval.terms import expand_aliases
+from app.retrieval.reranker import LocalCrossEncoderReranker
 from app.index_guard import check_read
 from app.knowledge import DOMAINS, preferences, policy_warnings
 from app.operations import ApiRequestError, PublicationLock, WorkPool
@@ -173,7 +174,9 @@ class ApiApplication:
                 raise ApiRequestError(str(exc), status=exc.status) from exc
         if route == "/v1/resources" and method == "GET" and not self._config.read_access:
             llm = self._config.llm
+            reranker = LocalCrossEncoderReranker.shared(self._config)
             return 200, {
+                "reranker": reranker.resource_status() if reranker else None,
                 "embedding": LocalEmbeddingService.shared(self._config.embedding).resource_status(),
                 "llm": (dict(context_tokens=llm.context_tokens, output_tokens=llm.output_tokens,
                              safety_tokens=llm.safety_tokens) if llm.context_tokens else None),

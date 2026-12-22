@@ -163,7 +163,12 @@ def search_settings(config: AppConfig) -> dict[str, object]:
     aliases = settings.pop("term_aliases")
     settings["term_alias_count"] = len(aliases)
     settings["term_alias_sha256"] = hashlib.sha256(json.dumps(aliases).encode()).hexdigest()
-    settings["reranker_enabled"] = settings.pop("reranker_model_path") is not None
+    enabled = settings.pop("reranker_model_path") is not None and settings["reranker_weight"] > 0
+    settings["reranker_enabled"] = enabled
+    if not enabled:
+        settings["reranker"] = "off"
+    elif settings["reranker"] == "off":
+        settings["reranker"] = "custom"
     return settings
 
 
