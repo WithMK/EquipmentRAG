@@ -53,7 +53,10 @@ visual:
 embedding:
   model_path: ./models/bge-m3
   batch_size: 4
-  device: cpu
+  device: cuda:0
+  precision: float16
+  vram_limit_mib: 6144
+  cpu_fallback: true
   normalize_embeddings: true
 
 chromadb:
@@ -72,9 +75,12 @@ search:
   rrf_k: 60
   # Optional site vocabulary, e.g. {VAC: [진공, vacuum], 원점: [home]}
   term_aliases: {}
-  reranker_model_path: null
+  # base (batch 2), nano (batch 8), or "off". Restart after changes.
+  reranker: base
+  reranker_precision: bfloat16
+  reranker_cpu_fallback: true
   reranker_weight: 0.5
-  reranker_device: null
+  reranker_device: cuda:0
 
 llm:
   provider: ollama

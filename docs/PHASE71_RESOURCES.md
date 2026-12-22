@@ -5,14 +5,14 @@
 | 항목 | 시작값 | 적용 범위 |
 | --- | --- | --- |
 | Qwen 27B | 32,768토큰, 슬롯 1개 | 기존 llama-server를 API로 호출 |
-| BGE-M3 | `cuda:0`, FP16, 배치 4 | 모델과 활성화 값 등을 포함한 프로세스별 PyTorch 할당 한도 6,144 MiB |
+| BGE-M3 | `cuda:0`, FP16, 배치 4 | 리랭커와 합산한 PyTorch 할당 한도 6,144 MiB |
 | 답변 | 최대 4,096토큰 | 한도 내에서 요청별로 더 작게 지정 가능 |
 | 여유 | 1,024토큰 | 템플릿과 부가 입력 오차 대비 |
-| 리랭커 | 기본 꺼짐 | 사용할 경우 CPU 권장 |
+| 리랭커 | Base GPU, BF16, 배치 2 | [Phase 7.2 설정과 Nano 전환](PHASE72_KURE.md) |
 
 ## 적용
 
-1. [Windows 공통 실행기](WINDOWS_LAUNCHER.md)의 전용 실행 폴더와 로컬 BGE-M3, CUDA 지원 PyTorch를 준비한다. 신규 설치는 예시 설정을 실행 폴더의 `config/runtime.yaml`로 복사한다. 기존 설치는 장비명, 프로젝트, 저장소와 경로를 유지하고 `embedding`, `llm` 및 `search.reranker_device`만 반영한다.
+1. [Windows 공통 실행기](WINDOWS_LAUNCHER.md)의 전용 실행 폴더와 로컬 BGE-M3와 선택한 KURE 모델, CUDA 지원 PyTorch를 준비한다. 신규 설치는 예시 설정을 실행 폴더의 `config/runtime.yaml`로 복사한다. 기존 설치는 장비명, 프로젝트, 저장소와 경로를 유지하고 `embedding`, `llm` 및 [리랭커 설정](PHASE72_KURE.md)을 반영한다.
 2. 기존 Qwen 프로세스가 있다면 그대로 사용한다. 실행 중인 서버가 없을 때만 아래 예시로 시작한다. 파일명과 별칭은 실제 설치와 맞춘다. 공통 실행기는 `http://127.0.0.1:8000/v1`에 연결하며, 이 모드의 시작·종료 명령은 외부 LLM을 제어하지 않는다.
 3. `deploy\Start.bat`으로 실행한다. 일반 API는 `python -m app serve --config <설정 경로>`를 사용한다. 두 방식 중 하나만 실행한다.
 
@@ -33,7 +33,9 @@ CUDA 메모리 부족 시 실제 입력 배치 크기를 절반씩 줄여 같은
 ```powershell
 # 공통 실행기 기본 포트. 일반 API는 8765를 사용한다.
 $api = "http://127.0.0.1:18765"
-(Invoke-RestMethod "$api/v1/resources").embedding
+$r = Invoke-RestMethod "$api/v1/resources"
+$r.embedding
+$r.reranker
 nvidia-smi
 ```
 

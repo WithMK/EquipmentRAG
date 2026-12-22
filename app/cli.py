@@ -17,7 +17,7 @@ from app.embedding.embedding_service import EmbeddingError
 from app.vectorstore.chroma_store import VectorStoreError
 from app.baseline import BaselineError, build_baseline, save_baseline
 from app.chat import ConversationSession, build_search_filters, run_chat
-from app.config import AppConfig, ConfigError, load_config
+from app.config import AppConfig, ConfigError, RERANKERS, load_config
 from app.document_indexer import (
     DocumentIndexerError,
     IncrementalDocumentIndexer,
@@ -108,6 +108,12 @@ def build_status(config: AppConfig) -> dict[str, object]:
                 and config.search.lexical_path.is_file()
             ),
             "rrf_k": config.search.rrf_k,
+            "reranker": config.search.reranker,
+            "reranker_device": config.search.reranker_device,
+            "reranker_precision": config.search.reranker_precision,
+            "reranker_batch_size": config.search.reranker_batch_size,
+            "reranker_max_length": config.search.reranker_max_length,
+            "reranker_cpu_fallback": config.search.reranker_cpu_fallback,
             "reranker_model_path": (
                 str(config.search.reranker_model_path)
                 if config.search.reranker_model_path
@@ -244,7 +250,7 @@ def format_status(status: dict[str, object]) -> str:
                 )
             ),
             (
-                "Reranker: "
+                f"Reranker: {search['reranker']} ({search['reranker_device'] or 'auto'}) "
                 + (
                     "ready"
                     if search["reranker_ready"]
@@ -269,8 +275,8 @@ def _state_label(state: dict[str, object]) -> str:
 
 
 def _load_command_config(args: argparse.Namespace) -> AppConfig:
-    config = (load_config(args.config, resolve_generation=False)
-              if args.command == "baseline" else load_config(args.config))
+    config = load_config(args.config, resolve_generation=args.command != "baseline",
+                         reranker=getattr(args, "reranker", None))
     if getattr(args, "chroma_path", None):
         config = replace(
             config,
@@ -293,6 +299,9 @@ def _load_command_config(args: argparse.Namespace) -> AppConfig:
             search_updates[field_name] = value
     reranker_path = getattr(args, "reranker_model_path", None)
     if reranker_path:
+        # Keep CLI custom models independent of the shipped KURE defaults.
+        search_updates.update(reranker="custom", reranker_max_length=None,
+                              reranker_precision="auto", reranker_batch_size=None)
         search_updates["reranker_model_path"] = (
             Path(reranker_path).expanduser().resolve(strict=False)
         )
@@ -628,7 +637,9 @@ def _add_retrieval_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--candidate-multiplier", type=int)
     parser.add_argument("--semantic-weight", type=float)
     parser.add_argument("--lexical-weight", type=float)
-    parser.add_argument("--reranker-model-path")
+    selector = parser.add_mutually_exclusive_group()
+    selector.add_argument("--reranker", choices=RERANKERS)
+    selector.add_argument("--reranker-model-path")
     parser.add_argument("--reranker-weight", type=float)
     parser.add_argument("--reranker-device")
 
@@ -642,6 +653,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = commands.add_parser("status", help="Show local readiness and index state")
     _add_config_arguments(status)
+    status.add_argument("--reranker", choices=RERANKERS)
     status.add_argument("--json", action="store_true")
     status.set_defaults(handler=_run_status)
 
@@ -685,6 +697,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the local retrieval and answer JSON API",
     )
     _add_config_arguments(serve)
+    serve.add_argument("--reranker", choices=RERANKERS)
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
     serve.add_argument("--allow-remote", action="store_true")
@@ -724,6 +737,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Measure offline retrieval quality from a JSONL dataset",
     )
     _add_config_arguments(evaluate)
+    evaluate.add_argument("--reranker", choices=RERANKERS)
     evaluate.add_argument("--dataset", required=True)
     evaluate.add_argument("--top-k", type=int)
     evaluate.add_argument("--min-hit-rate", type=float, default=0.0)

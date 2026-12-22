@@ -21,7 +21,7 @@ from app.llm.factory import create_llm_client
 from app.llm.llama_client import TokenBudgetExceeded, TokenCounterUnavailable
 from app.models.document_models import DocumentChunkMetadata
 from app.retrieval.terms import (
-    alarms, exact_hit, exact_terms as _exact_terms, expand_aliases, query_terms, words,
+    ALARM, alarms, exact_hit, exact_terms as _exact_terms, expand_aliases, query_terms, words,
 )
 from app.retrieval.document_retriever import (
     DocumentRetrievalError,
@@ -308,12 +308,8 @@ class RagService:
             and config.search.lexical_path is not None
         ):
             self._lexical_store = SQLiteFtsStore(config.search.lexical_path)
-        if self._reranker is None and config.search.reranker_model_path is not None:
-            self._reranker = LocalCrossEncoderReranker(
-                config.search.reranker_model_path,
-                device=config.search.reranker_device,
-                batch_size=config.embedding.batch_size,
-            )
+        if self._reranker is None:
+            self._reranker = LocalCrossEncoderReranker.shared(config)
         try:
             if source_type == "all":
                 if search is not None:
@@ -524,6 +520,8 @@ class RagService:
                     candidate_limit=candidate_limit,
                     filters=filters,
                 )
+            elif _missing_alarm(normalized_query, sources):
+                sources = ()
             elif use_extended_candidates:
                 sources = _rerank_sources(
                     normalized_query,
@@ -589,6 +587,8 @@ class RagService:
             lexical_weight=self._config.search.lexical_weight,
             rrf_k=self._config.search.rrf_k,
         )
+        if _missing_alarm(query, fused):
+            return ()
         if self._reranker is not None and fused:
             fused = _rerank_fused(
                 query,
@@ -947,6 +947,12 @@ def _rrf_fuse(
                 exact_score=exact_scores.get(key), lexical_score=lexical_scores.get(key))
         for key in ordered
     )
+
+
+def _missing_alarm(query: str, sources: Sequence[RagSource]) -> bool:
+    # A bare alarm ID with zero exact hits has no evidence. Do not spend a
+    # reranking batch on near misses or let a vector neighbor change that status.
+    return bool(ALARM.fullmatch(query)) and not alarm_hits(query, sources)
 
 
 def _rerank_fused(

@@ -13,6 +13,10 @@ from typing import Any, Mapping, Sequence
 import yaml
 
 
+DEFAULT_GPU_MIB = 6144
+RERANKERS = ("base", "nano", "off")
+
+
 class ConfigError(ValueError):
     """Raised when the YAML configuration is missing or invalid."""
 
@@ -86,6 +90,16 @@ class SearchConfig:
     lexical_path: Path | None = None
     rrf_k: int = 60
     term_aliases: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    reranker: str = "off"
+    reranker_batch_size: int | None = None
+    reranker_precision: str = "auto"
+    reranker_cpu_fallback: bool = False
+    reranker_max_length: int | None = None
+
+    def __post_init__(self):
+        if self.reranker in ("base", "nano") and not re.fullmatch(
+                r"cpu|cuda(?::[0-9]+)?", self.reranker_device or ""):
+            raise ConfigError("search.reranker_device must be cpu, cuda or cuda:N")
 
 
 @dataclass(frozen=True)
@@ -296,7 +310,8 @@ def _resolve_path(raw_path: str, project_root: Path) -> Path:
 
 
 def load_config(
-    config_path: str | Path = "config/config.yaml", *, resolve_generation: bool = True
+    config_path: str | Path = "config/config.yaml", *, resolve_generation: bool = True,
+    reranker: str | None = None,
 ) -> AppConfig:
     """Load and validate a YAML configuration file.
 
@@ -322,6 +337,9 @@ def load_config(
     embedding = _section(parsed, "embedding")
     chromadb = _section(parsed, "chromadb")
     search = _section(parsed, "search")
+    if reranker is not None:
+        search = {**search, "reranker": reranker, "reranker_model_path": None}
+    search_config = _build_search_config(search, project_root)
     llm = _section(parsed, "llm")
     logging_config = _section(parsed, "logging")
     document_data = parsed.get("document")
@@ -389,6 +407,13 @@ def load_config(
         raise ConfigError("embedding.precision must be auto or float16")
     limit = _positive_int(embedding, "vram_limit_mib", "embedding") if "vram_limit_mib" in embedding else None
     fallback = _boolean(embedding, "cpu_fallback", "embedding") if "cpu_fallback" in embedding else False
+    if search_config.reranker in ("base", "nano") and search_config.reranker_device.startswith("cuda"):
+        # Upgrading an auto-device YAML must not leave BGE outside the managed GPU budget.
+        if device is None:
+            device = search_config.reranker_device
+        if device.startswith("cuda") and limit is None:
+            limit = DEFAULT_GPU_MIB
+            fallback = embedding.get("cpu_fallback", True)
     if (limit or fallback or precision != "auto") and not re.fullmatch(r"cuda(?::[0-9]+)?", device or ""):
         raise ConfigError("GPU options require embedding.device cuda or cuda:N")
 
@@ -428,7 +453,7 @@ def load_config(
             path=_resolve_path(_required_string(chromadb, "path", "chromadb"), project_root),
             collection_name=_required_string(chromadb, "collection_name", "chromadb"),
         ),
-        search=_build_search_config(search, project_root),
+        search=search_config,
         llm=LlmConfig(
             provider=provider,
             context_tokens=context, output_tokens=output, safety_tokens=safety,
@@ -473,6 +498,48 @@ def _term_aliases(search: Mapping[str, Any]) -> tuple[tuple[str, tuple[str, ...]
     return tuple(result.items())
 
 
+def _reranker_options(search: Mapping[str, Any], project_root: Path) -> dict[str, Any]:
+    """Resolve a named local export or the original, explicit CrossEncoder path."""
+    reranker_path_value = _optional_string(search, "reranker_model_path", "search")
+    # Keep old YAML files with a custom path or no reranker working as before.
+    profile = search.get("reranker", "off")
+    if profile is False:  # PyYAML also parses unquoted "off" as False.
+        profile = "off"
+    if not isinstance(profile, str) or profile.strip().lower() not in RERANKERS:
+        raise ConfigError("search.reranker must be base, nano or off")
+    profile = profile.strip().lower()
+    if reranker_path_value and "reranker" in search:
+        raise ConfigError("Choose search.reranker or search.reranker_model_path, not both")
+    if reranker_path_value:
+        profile = "custom"
+    kure = profile in ("base", "nano")
+    if kure:
+        directory = _optional_string(search, "reranker_models_dir", "search") or "./models"
+        reranker_path_value = str(Path(directory) / f"KURE-Reranker-{profile}")
+    reranker_device = _optional_string(search, "reranker_device", "search")
+    if kure:
+        reranker_device = reranker_device or "cuda:0"
+    precision = search.get("reranker_precision", "bfloat16" if kure else "auto")
+    if precision not in ("auto", "float16", "bfloat16", "float32"):
+        raise ConfigError("Invalid search.reranker_precision")
+    batch = {"base": 2, "nano": 8}.get(profile)
+    if "reranker_batch_size" in search:
+        batch = _positive_int(search, "reranker_batch_size", "search")
+    length = 8192 if kure else None
+    if "reranker_max_length" in search:
+        length = _positive_int(search, "reranker_max_length", "search")
+        if kure and length > 8192:
+            raise ConfigError("KURE search.reranker_max_length cannot exceed 8192")
+    cpu_fallback = (_boolean(search, "reranker_cpu_fallback", "search")
+                    if "reranker_cpu_fallback" in search else kure)
+    return dict(
+        reranker=profile, reranker_device=reranker_device, reranker_batch_size=batch,
+        reranker_precision=precision, reranker_cpu_fallback=cpu_fallback, reranker_max_length=length,
+        reranker_model_path=_resolve_path(reranker_path_value, project_root) if reranker_path_value else None,
+        reranker_weight=_optional_number(search, "reranker_weight", "search", 0.5),
+    )
+
+
 def _build_search_config(
     search: Mapping[str, Any],
     project_root: Path,
@@ -499,14 +566,6 @@ def _build_search_config(
         raise ConfigError(
             "'search.semantic_weight' and 'search.lexical_weight' cannot both be zero"
         )
-    reranker_path_value = search.get("reranker_model_path")
-    if reranker_path_value is not None and (
-        not isinstance(reranker_path_value, str) or not reranker_path_value.strip()
-    ):
-        raise ConfigError(
-            "'search.reranker_model_path' must be a non-empty string or null"
-        )
-    reranker_device = _optional_string(search, "reranker_device", "search")
     exact_match_enabled = search.get("exact_match_enabled", True)
     if not isinstance(exact_match_enabled, bool):
         raise ConfigError("'search.exact_match_enabled' must be a boolean")
@@ -538,18 +597,7 @@ def _build_search_config(
         ),
         semantic_weight=semantic_weight,
         lexical_weight=lexical_weight,
-        reranker_model_path=(
-            _resolve_path(reranker_path_value, project_root)
-            if isinstance(reranker_path_value, str)
-            else None
-        ),
-        reranker_weight=_optional_number(
-            search,
-            "reranker_weight",
-            "search",
-            0.5,
-        ),
-        reranker_device=reranker_device,
+        **_reranker_options(search, project_root),
         exact_match_enabled=exact_match_enabled,
         lexical_backend=lexical_backend.strip().lower(),
         lexical_path=(

@@ -15,6 +15,8 @@ GitHub (Framework와 합성 테스트만)
   ├─ repository/EquipmentRAG-main.bundle
   ├─ wheels/*.whl
   ├─ models/embedding/bge-m3/*
+  ├─ models/KURE-Reranker-base/*
+  ├─ models/KURE-Reranker-nano/* (선택)
   ├─ models/llm/*.gguf
   ├─ installers/Python 및 LLM Runtime 설치 파일
   └─ SHA256SUMS.txt
@@ -152,6 +154,8 @@ Internet 연결이 필요하지 않습니다. 운영 및 보안 내용은 `docs/
 ## 5. 모델과 Runtime 준비
 
 ### 5.1 Embedding 모델
+
+신규 설정은 [KURE-Reranker-base](PHASE72_KURE.md)를 사용합니다. 선택한 모델의 전체 폴더와 새 requirements에 맞춘 wheel을 함께 준비합니다.
 
 BGE-M3 Sentence Transformers 디렉터리 전체를 다음 예시 위치에 복사합니다.
 
