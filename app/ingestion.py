@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.document_indexer import IncrementalDocumentIndexer
+from app.knowledge import document_metadata, managed_metadata
 from app.models.document_models import DocumentSourceFile
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
@@ -41,7 +42,7 @@ def _text(value, name, limit=200):
 
 
 def validate_upload(payload):
-    if not isinstance(payload, dict) or set(payload) - {'filename', 'content_base64', 'project', 'equipment', 'version', 'source_key'}:
+    if not isinstance(payload, dict) or set(payload) - {'filename', 'content_base64', 'project', 'equipment', 'version', 'source_key', 'metadata'}:
         raise IngestionError('Invalid upload fields')
     filename = _text(payload.get('filename'), 'filename', 180)
     if re.search(r'[\\/:*?"<>|]', filename) or filename.endswith(('.', ' ')) or filename.startswith('.'):
@@ -128,7 +129,9 @@ class IngestionStore:
         with closing(self.connect()) as db:
             for row in db.execute('SELECT data FROM documents'):
                 data = json.loads(row[0])
-                if not data['pending_ids']:
+                if not data['pending_ids'] and not (
+                    data.get('metadata') and data['chunk_ids'] and data['status'] in {'queued', 'indexing', 'failed'}
+                ):
                     continue
                 if any(getattr(filters, key, None) and getattr(filters, key) != data[key] for key in ('project', 'equipment')):
                     continue
@@ -138,6 +141,12 @@ class IngestionStore:
     def submit(self, namespace, payload):
         self.namespace(namespace)
         filename, content, project, equipment, version = validate_upload(payload)
+        try:
+            metadata = managed_metadata(payload.get('metadata', {}))
+            if metadata:
+                metadata = managed_metadata(document_metadata(metadata['domain'], filename, content, metadata))
+        except (ValueError, TypeError) as exc:
+            raise IngestionError('Invalid document metadata') from exc
         source_key = payload.get('source_key', '')
         if not isinstance(source_key, str) or (source_key and not re.fullmatch(r'watch:[a-zA-Z0-9_-]{1,64}:[a-f0-9]{64}', source_key)):
             raise IngestionError('Invalid source_key')
@@ -152,7 +161,7 @@ class IngestionStore:
                     raise IngestionError('Document search binding cannot change', 409)
                 if old['status'] == 'deleted' and source_key:
                     raise IngestionError('Deleted watched files require a new source identity', 409)
-                if old['sha256'] == digest and old['status'] != 'deleted':
+                if old['sha256'] == digest and old.get('metadata', {}) == metadata and old['status'] != 'deleted':
                     return self.public(old)
                 if old['status'] in {'queued', 'indexing'} or version != old['version']:
                     raise IngestionError('Document changed or is busy; refresh before replacing', 409)
@@ -162,6 +171,7 @@ class IngestionStore:
             if old and old['desired_state'] == 'deleted' and old['status'] != 'deleted':
                 raise IngestionError('Finish or retry deletion before uploading', 409)
             data = dict(id=identity, namespace=namespace, filename=filename, project=project, equipment=equipment,
+                        metadata=metadata,
                         source_key=source_key, desired_state=desired, operation='index' if desired == 'active' else 'exclude',
                         sha256=digest, size=len(content), status='queued', error='', version=(old['version'] + 1 if old else 1),
                         chunks=0, indexed_sha256=old['indexed_sha256'] if old else '', updated_at=_now(),
@@ -309,9 +319,13 @@ class IngestionWorker:
             with tempfile.TemporaryDirectory(dir=self.store.root) as directory:
                 path = Path(directory) / data['filename']
                 path.write_bytes(content)
+                hints = dict(data.get('metadata', {}))
+                # Retain the queue's private owner ID independently of an edition family.
+                if 'document_id' in hints:
+                    hints['family_id'] = hints.pop('document_id')
                 source = DocumentSourceFile(path, f"uploads/{data['namespace']}/{data['filename']}", data['project'],
                     data['sha256'], data['sha256'], data['updated_at'],
-                    {'document_id': 'upload-' + data['id'], 'project': data['project'], 'equipment': data['equipment']})
+                    {**hints, 'document_id': 'upload-' + data['id'], 'project': data['project'], 'equipment': data['equipment']})
                 records = self.indexer.prepare_records(source)
             if not records:
                 raise IngestionError('No extractable text; check the file or OCR configuration')

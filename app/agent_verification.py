@@ -7,6 +7,7 @@ import unicodedata
 
 from app.agent_context import Snapshot
 from app.evidence import COMPARISONS, context_issue, value_issue
+from app.knowledge import policy_warnings
 from app.operations import ApiRequestError
 from app.retrieval.terms import ALARM, alarms, exact_hit, exact_terms
 
@@ -28,7 +29,9 @@ _SPLIT = re.compile(r"[\n;]|(?<=[.!?。])\s+")
 _ROW = re.compile(_SPLIT.pattern + r"|[,，](?!\d)")
 _STATES = {"on", "off", "true", "false", "금지", "불가", "아님", "없음", "않음"}
 _HOLDS = {"UNSUPPORTED_CLAIM", "SPLIT_CLAIM", "REVISION_CONFLICT", "VALUE_CONFLICT",
-          "QUESTION_MISMATCH", "AMBIGUOUS_CONDITION", "EVIDENCE_TOO_LARGE"}
+          "QUESTION_MISMATCH", "AMBIGUOUS_CONDITION", "EVIDENCE_TOO_LARGE",
+          "DEPLOYMENT_UNCONFIRMED", "COMMIT_UNCONFIRMED",
+          "INSTALLED_MODEL_UNCONFIRMED", "MATCHING_REFERENCE_MISSING"}
 
 
 @dataclass
@@ -76,7 +79,8 @@ def _facts(text):
 
 def _source_text(source):
     method = source.method_name + "()" if source.method_name else ""
-    return " ".join((source.unit, source.class_name, method, source.code))
+    return " ".join((source.unit, source.class_name, method, source.manufacturer,
+                     source.model_number, source.author, source.code))
 
 
 def _check(claim, source, evidence, rows):
@@ -156,11 +160,15 @@ def verify_answer(key: str, snapshot: Snapshot, answer: str) -> dict:
     if sum(len(s.code) for s in cited.values()) > 512000:
         issues.append({"code": "EVIDENCE_TOO_LARGE"})
         return result()
-    problem = context_issue(cited.values(), by_unit=True)
+    problem = "revision_conflict" if snapshot.history else context_issue(cited.values(), by_unit=True)
     if problem:
         issues.append({"code": "REVISION_CONFLICT" if problem == "revision_conflict" else "VALUE_CONFLICT"})
         return result()
 
+    warnings = policy_warnings(snapshot.query, cited.values(), snapshot.build, snapshot.commit)
+    warnings.extend(policy_warnings(answer, cited.values(), snapshot.build, snapshot.commit))
+    for warning in dict.fromkeys(warnings):
+        issues.append({"code": warning})
     support = {}
     for label, source in cited.items():
         facts = _facts(_source_text(source))

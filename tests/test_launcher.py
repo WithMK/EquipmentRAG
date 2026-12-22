@@ -47,3 +47,38 @@ class SharedLauncherTests(unittest.TestCase):
         self.assertEqual(launcher.scan(api)['counts']['ready'], 1)
         self.assertEqual(launcher.scan(api)['submitted'], 0)
         self.assertEqual(len(api.ingestion.store.list('station')), 1)
+
+    def test_domain_subtrees_and_sidecar_only_switch(self):
+        cfg = launcher.CFG
+        vectors = FakeStore()
+        index = IncrementalDocumentIndexer(cfg, embedding=FakeEmbedding(), vector_store=vectors)
+        api = ApiApplication(cfg, ingestion_root=self.root / 'db/ingestion',
+                             ingestion_key='x' * 32, ingestion_indexer=index)
+        api.ingestion.start()
+        self.addCleanup(api.ingestion.close)
+        docs = self.root / 'documents'
+        for folder in ('01_Work/팀', '02_Equipment/unit', '03_Reference/사양', 'ignored'):
+            path = docs / folder / '공통.md'
+            path.parent.mkdir(parents=True)
+            path.write_text('Loader', encoding='utf8')
+        first = docs / '02_Equipment/unit/공통.md.metadata.yaml'
+        first.write_text('document_id: spec\nrevision: r1\ndocument_status: active\n')
+        other = docs / '02_Equipment/unit/new.md'
+        other.write_text('Loader')
+        second = Path(str(other) + '.metadata.yaml')
+        second.write_text('document_id: spec\nrevision: r2\n')
+        self.assertEqual(launcher.scan(api)['counts']['ready'], 4)
+        self.assertEqual({r.metadata.domain for r in vectors.records.values()}, {'work', 'equipment', 'reference'})
+        self.assertEqual(launcher.scan(api)['submitted'], 0)
+        second.write_text('document_id: spec\nrevision: r2\ndocument_status: active\n')
+        with self.assertRaisesRegex(ValueError, "revision conflict"):
+            launcher.scan(api)
+        first.write_text('document_id: spec\nrevision: r1\ndocument_status: obsolete\nis_latest: false\n')
+        self.assertEqual(launcher.scan(api)['submitted'], 2)
+        self.assertEqual(len(vectors.records), 4)
+        current = [r.metadata.revision for r in vectors.records.values()
+                   if r.metadata.family_id == "spec" and r.metadata.is_latest]
+        self.assertEqual(current, ['r2'])
+        (docs / '01_Work/팀/공통.md').unlink()
+        self.assertEqual(launcher.scan(api)['counts']['excluded'], 1)
+        self.assertEqual({r.metadata.domain for r in vectors.records.values()}, {'equipment', 'reference'})

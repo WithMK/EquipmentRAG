@@ -70,8 +70,64 @@ def write_report(path, data):
     temp.replace(path)
 
 
+def watched_files():
+    """Keep existing loose files. Recurse only into deliberately named domains."""
+    from app.knowledge import FOLDERS
+    from app.ingestion import EXTENSIONS
+
+    def fail(error):
+        raise error  # An unreadable subtree is not a request to remove its files.
+
+    if not DOCS.is_dir() or DOCS.is_symlink() or DOCS.is_junction():
+        raise RuntimeError("documents 폴더를 확인하세요.")
+    excluded = {s.casefold() for s in CFG.document.exclude_directories}
+    for directory, names, files in os.walk(DOCS, onerror=fail):
+        root = Path(directory)
+        names[:] = [name for name in names if (root != DOCS or name.casefold() in FOLDERS)
+                    and not name.startswith(".") and name.casefold() not in excluded
+                    and not (root / name).is_symlink() and not (root / name).is_junction()]
+        for name in files:
+            path = root / name
+            if (not name.startswith((".", "~$")) and not path.is_symlink() and path.is_file()
+                    and (path.suffix.lower() in EXTENSIONS or name.endswith(".metadata.yaml"))):
+                yield path
+
+
+def watched_documents():
+    from app.ingestion import EXTENSIONS
+    from app.knowledge import document_metadata, folder_domain, managed_metadata
+    from app.models.document_models import DocumentSourceFile
+    from app.ownership import conflicts
+    from app.parsers.document_scanner import DocumentScanner
+
+    entries, sources = {}, []
+    for path in sorted(watched_files()):
+        if path.suffix.lower() not in EXTENSIONS:
+            continue
+        rel = path.relative_to(DOCS).as_posix()
+        domain = folder_domain("", rel)
+        key = rel.casefold()
+        metadata = {}
+        if domain:
+            key = "watch:domains:" + hashlib.sha256(key.encode()).hexdigest()
+            sidecar = DocumentScanner._load_sidecar(path)
+            for field, binding in (("equipment", CFG.equipment.name), ("project", PROJECT)):
+                if field in sidecar and sidecar.pop(field) != binding:
+                    raise ValueError(f"Wrong {field} in {rel}")
+            metadata = managed_metadata(document_metadata(domain, rel, b"", sidecar))
+            sources.append(DocumentSourceFile(path, rel, PROJECT, "", "", "", metadata))
+        if key in entries:
+            raise ValueError(f"Duplicate document path: {rel}")
+        entries[key] = (path, rel, metadata)
+    issues = conflicts(sources, CFG.equipment.name, versioned=True)
+    if issues:
+        raise ValueError(f"Document revision conflict: {issues}")
+    return entries
+
+
 def scan(application, force=False):
-    from app.ingestion import EXTENSIONS, MAX_FILE_BYTES
+    from app.ingestion import MAX_FILE_BYTES
+    from app.knowledge import document_metadata, managed_metadata
 
     def api(path, data=None):
         return application.dispatch("GET" if data is None else "POST", ROUTE + path,
@@ -79,9 +135,6 @@ def scan(application, force=False):
 
     def action(item, name):
         return api(f"/documents/{item['id']}/{name}", {"version": item["version"]})
-
-    if not DOCS.is_dir() or DOCS.is_symlink() or DOCS.is_junction():
-        raise RuntimeError("documents 폴더를 확인하세요.")
 
     def wait_idle():
         deadline = time.monotonic() + 3600
@@ -94,16 +147,12 @@ def scan(application, force=False):
             time.sleep(0.5)
 
     wait_idle()
-    items = {d["filename"].casefold(): d for d in api("/documents")["documents"]}
-    found, errors = set(), []
+    items = {d.get("source_key") or d["filename"].casefold(): d for d in api("/documents")["documents"]
+             if not d.get("source_key") or d["source_key"].startswith("watch:domains:")}
+    found, errors = watched_documents(), []
     submitted = 0
-    for path in sorted(DOCS.iterdir()):
-        if path.name.startswith((".", "~$")) or path.suffix.lower() not in EXTENSIONS:
-            continue
-        if path.is_symlink() or not path.is_file():
-            continue
-        key = path.name.casefold()
-        found.add(key)
+    # Retire old editions before publishing a replacement.
+    for key, (path, rel, metadata) in sorted(found.items(), key=lambda pair: pair[1][2].get("is_latest", True)):
         old = items.get(key)
         try:
             before = path.stat()
@@ -114,7 +163,9 @@ def scan(application, force=False):
                 raise ValueError("저장 중입니다. 다시 시도하세요.")
             if old and (old["project"] != PROJECT or old["equipment"] != CFG.equipment.name):
                 raise ValueError("Document belongs to another project")
-            if old and old["sha256"] == hashlib.sha256(content).hexdigest():
+            if metadata:
+                metadata = managed_metadata(document_metadata(metadata["domain"], rel, content, metadata))
+            if old and old["sha256"] == hashlib.sha256(content).hexdigest() and old.get("metadata", {}) == metadata:
                 if old["desired_state"] == "excluded":
                     action(old, "restore")
                     submitted += 1
@@ -124,6 +175,7 @@ def scan(application, force=False):
                     submitted += 1
                 continue
             uploaded = api("/documents", {"filename": path.name, "project": PROJECT,
+                "source_key": key if metadata else "", "metadata": metadata,
                 "version": old["version"] if old else 0,
                 "content_base64": base64.b64encode(content).decode("ascii")})
             if uploaded["desired_state"] == "excluded":
@@ -131,7 +183,7 @@ def scan(application, force=False):
                 action(uploaded, "restore")
             submitted += 1
         except Exception as exc:
-            errors.append(f"{path.name} - {exc}")
+            errors.append(f"{rel} - {exc}")
     for key, old in items.items():
         if (key not in found and old["project"] == PROJECT and old["equipment"] == CFG.equipment.name
                 and old["desired_state"] == "active"):
@@ -172,8 +224,8 @@ def run_server():
                 requests = list(STATE.glob("index-*.request"))
                 if requests or time.monotonic() >= next_check:
                     try:
-                        stamp = sorted((p.name, p.stat().st_size, p.stat().st_mtime_ns)
-                                       for p in DOCS.iterdir() if not p.is_symlink() and p.is_file())
+                        stamp = sorted((p.relative_to(DOCS).as_posix(), p.stat().st_size, p.stat().st_mtime_ns)
+                                       for p in watched_files())
                         if requests or stamp != previous:
                             report = scan(application, bool(requests))
                             previous = stamp if not report["errors"] else None

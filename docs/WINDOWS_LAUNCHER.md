@@ -36,7 +36,7 @@ if (!(Test-Path config\runtime.yaml)) {
 ## 사용과 업데이트
 
 - `deploy\Start.bat`은 로컬 Ollama(11445)와 웹 UI(기본 18765)를 시작합니다. 같은 PC에서 공통 실행기 한 개만 사용합니다.
-- `documents` 바로 아래의 MD, TXT, PDF, DOCX, XLSX, PPTX를 기본 15초 간격으로 확인합니다. [관리형 등록](MANAGED_INGESTION.md)의 10 MiB 제한을 적용합니다. 복사를 끝낸 파일을 넣으세요.
+- `documents` 바로 아래와 [세 분류 폴더](KNOWLEDGE_DOMAINS.md) `01_Work`, `02_Equipment`, `03_Reference`의 모든 하위 경로에서 MD, TXT, PDF, DOCX, XLSX, PPTX를 기본 15초 간격으로 확인합니다. [관리형 등록](MANAGED_INGESTION.md)의 10 MiB 제한을 적용합니다. 복사를 끝낸 파일을 넣으세요.
 - `deploy\Index.bat`은 변경 시각과 무관하게 내용을 다시 확인하고 실패한 파일의 재시도를 요청합니다. 결과는 state/summary.json에 기록됩니다.
-- 파일을 빼면 검색에서 제외되고 최신 원문은 db/ingestion에 보관됩니다. 같은 이름으로 다시 넣으면 복구합니다. 이전 내용이 남을 수 있으므로 실패 시 로그와 상태를 확인하세요.
+- 파일을 빼면 검색에서 제외되고 최신 원문은 db/ingestion에 보관됩니다. 같은 상대 경로에 다시 넣으면 복구합니다. 이전 내용이 남을 수 있으므로 실패 시 로그와 상태를 확인하세요.
 - `deploy\Stop.bat`으로 실행기를 종료한 뒤 데이터와 설정을 함께 백업합니다. 승인된 새 버전의 소스만 교체하고 의존성 변경을 확인한 뒤 Start.bat을 실행합니다. 각 PC의 설정과 자료는 동기화하지 않습니다. 색인 경로나 모델 등 바인딩이 달라지면 기존 등록 DB를 덮어쓰지 말고 별도 실행 폴더에서 재구축하세요.

@@ -33,6 +33,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s tests -p test_mcp_server.py -v
       - run: python -m unittest discover -s tests -p test_ingestion.py -v
+      - run: python -m unittest discover -s tests -p test_launcher.py -v
+      - run: python -m unittest discover -s tests -p test_knowledge.py -v
       - name: Verify backend-limited Chroma request batching
         run: python -m unittest discover -s tests -p test_chroma_batching.py -v
       - name: Verify request lifecycle and offline transfers

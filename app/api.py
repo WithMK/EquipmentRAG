@@ -24,6 +24,7 @@ from app.config import AppConfig, ConfigError, load_config
 from app.evidence import supporting_hits
 from app.retrieval.terms import expand_aliases
 from app.index_guard import check_read
+from app.knowledge import DOMAINS, preferences, policy_warnings
 from app.operations import ApiRequestError, PublicationLock, WorkPool
 from app.llm.base import ChatMessage
 from app.rag_service import RagAnswer, RagError, RagService, RagSource, UnifiedSearchFilters
@@ -205,6 +206,7 @@ class ApiApplication:
                 "equipment": grant.equipment, "project": grant.project,
                 "repository": grant.repository, "software_build": grant.software_build,
                 "generation": grant.generation,
+                **({"source_commit": grant.source_commit} if grant.source_commit else {}),
             }
         if route == "/v1/scope":
             if not scope:
@@ -263,7 +265,7 @@ class ApiApplication:
                     return 200, self._agent_context(payload, source_type, filters, top_k, owner, scope, ticket)
             try:
                 data, sources = self._execute(
-                    payload, source_type, filters, top_k, include_content, answering, ticket, probe
+                    payload, source_type, filters, top_k, include_content, answering, ticket, probe, scope
                 )
             except (RagError, ApiRequestError) as exc:
                 if not probe or (isinstance(exc, ApiRequestError) and exc.status != 503):
@@ -296,7 +298,13 @@ class ApiApplication:
 
     def _agent_context(self, payload, kind, filters, top_k, owner, scope, ticket):
         keys = {"max_sources", "max_tokens", "max_chars", "compression"}
-        _reject_unknown_keys(payload, keys | {"query", "source_type", "filters", "top_k"})
+        _reject_unknown_keys(payload, keys | {"query", "source_type", "filters", "top_k", "history"})
+        history = _boolean(payload.get("history", False), "history")
+        if history:
+            if scope:
+                raise ApiRequestError("History is unavailable to scoped readers", status=403)
+            if kind != "document" or not filters.document_id or not filters.revision:
+                raise ApiRequestError("History requires document source_type, document_id and revision")
         budget = Budget(**{k: payload[k] for k in keys if k in payload})
         query = _required_string(payload.get("query"), "query")
         if len(query) > 4096:
@@ -313,12 +321,21 @@ class ApiApplication:
         ticket.check()
         if scope and any(not in_scope(s, filters, kind) for s in sources):
             raise ApiRequestError("Outside approved read scope", status=403)
+        if history and any(s.source_type != "document" or s.document_id != filters.document_id
+                           or s.revision != filters.revision for s in sources):
+            raise ApiRequestError("Historical edition mismatch", status=409)
         result, originals = select_context(
-            expand_aliases(query, self._config.search.term_aliases), sources, budget, issue=issue
+            expand_aliases(query, self._config.search.term_aliases), sources, budget, issue=issue, history=history
         )
         result["scope"] = scope
+        binding = scope or {}
+        build, commit = binding.get("software_build", ""), binding.get("source_commit", "")
+        result["policy"] = _search_policy(query, originals.values(), binding)
         if originals:
-            self._evidence.save(result["retrieval_id"], owner, self._request_lock.epoch, kind, filters, query, originals)
+            if history:
+                result["status"] = "HISTORICAL_REFERENCE"
+            self._evidence.save(result["retrieval_id"], owner, self._request_lock.epoch, kind, filters, query,
+                                originals, build=build, commit=commit, history=history)
         return result
 
     @staticmethod
@@ -344,7 +361,7 @@ class ApiApplication:
             except (OSError, ValueError) as exc:
                 raise ApiRequestError("Generation changed", status=503) from exc
 
-    def _execute(self, payload, source_type, filters, top_k, include_content, answering, ticket, probe):
+    def _execute(self, payload, source_type, filters, top_k, include_content, answering, ticket, probe, scope):
         publication = self._request_lock
         epoch = None
 
@@ -371,6 +388,7 @@ class ApiApplication:
                 "query": query,
                 "source_type": source_type,
                 "result_count": len(sources),
+                "policy": _search_policy(query, sources, scope or {}),
                 "sources": [
                     source.to_dict(include_code=include_content)
                     for source in sources
@@ -406,7 +424,8 @@ class ApiApplication:
         with ticket.acquire(self._work.generation):
             service = self._service(source_type)
             if isinstance(service, RagService):
-                answer = service.ask(question, _read_window=read_window(), _checkpoint=ticket.check, **options)
+                answer = service.ask(question, _read_window=read_window(), _checkpoint=ticket.check,
+                                     _deployment=scope, **options)
             else:
                 # Compatibility with external single-step service implementations.
                 with read_window():
@@ -628,6 +647,9 @@ def build_json_filters(
                 "is_latest",
                 "document_id",
                 "file_extension",
+                "domain",
+                "model_number",
+                "manufacturer",
             },
             prefix="filters.document",
         )
@@ -651,7 +673,13 @@ def build_json_filters(
             if "is_latest" in document_data
             else (None if revision else True)
         )
+        domain = _optional_string(document_data.get("domain"), "filters.document.domain")
+        if domain is not None and domain not in DOMAINS:
+            raise ApiRequestError("filters.document.domain must be work, equipment or reference")
         document = DocumentSearchFilters(
+            domain=domain,
+            model_number=_optional_string(document_data.get("model_number"), "filters.document.model_number"),
+            manufacturer=_optional_string(document_data.get("manufacturer"), "filters.document.manufacturer"),
             project=_optional_string(document_data.get("project"), "filters.document.project"),
             equipment=_optional_string(document_data.get("equipment"), "filters.document.equipment")
             or config.equipment.name,
@@ -671,6 +699,11 @@ def build_json_filters(
         return document
     assert code is not None
     return code
+
+
+def _search_policy(query, sources, binding):
+    warnings = policy_warnings(query, sources, binding.get("software_build", ""), binding.get("source_commit", ""))
+    return {"preferred_domains": list(preferences(query)), "warnings": warnings}
 
 
 def _mapping(value: object, name: str) -> Mapping[str, Any]:

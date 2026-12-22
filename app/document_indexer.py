@@ -127,7 +127,7 @@ class IncrementalDocumentIndexer:
     def prepare_records(self, source: DocumentSourceFile) -> list[VectorRecord]:
         """Parse and embed one owned upload without scanning or deleting other files."""
         prepared = self._prepare({source.relative_path: source}, [source.relative_path])
-        return self._embed(prepared)[source.relative_path]
+        return self._embed(prepared, managed=True)[source.relative_path]
 
     def replace_records(self, records: Sequence[VectorRecord], owned_ids: set[str]) -> None:
         """Retry-safe convergence of both indexes; caller journals owned IDs first."""
@@ -314,6 +314,7 @@ class IncrementalDocumentIndexer:
         prepared: Sequence[
             tuple[DocumentSourceFile, NormalizedDocument, list[DocumentChunk]]
         ],
+        *, managed: bool = False,
     ) -> dict[str, list[VectorRecord]]:
         flattened = [
             (source, document, index, chunk)
@@ -347,6 +348,11 @@ class IncrementalDocumentIndexer:
                 project=document.project,
                 unit=document.unit,
                 document_type=document.document_type,
+                domain=source.metadata.get("domain", ""),
+                family_id=source.metadata.get("family_id", "") if managed else "",
+                model_number=str(source.metadata.get("model_number") or ""),
+                manufacturer=str(source.metadata.get("manufacturer") or ""),
+                author=str(source.metadata.get("author") or ""),
                 title=document.title,
                 revision=document.revision,
                 document_status=document.document_status,
@@ -366,7 +372,7 @@ class IncrementalDocumentIndexer:
             )
             records[source.relative_path].append(
                 VectorRecord(
-                    publication_key(document, index) if self._config.generation_root
+                    publication_key(document, index) if self._config.generation_root or (metadata.domain and not managed)
                     else _chunk_id(document.equipment, document.document_id, index),
                     chunk.content,
                     vector,

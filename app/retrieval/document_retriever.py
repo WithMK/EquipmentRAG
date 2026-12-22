@@ -8,6 +8,7 @@ from typing import Any, Protocol
 
 from app.index_guard import check_read
 from app.config import AppConfig, ChromaConfig
+from app.knowledge import DOMAINS
 from app.embedding.embedding_service import EmbeddingError, LocalEmbeddingService
 from app.models.document_models import DocumentChunkMetadata
 from app.vectorstore.chroma_store import (
@@ -50,8 +51,13 @@ class DocumentSearchFilters:
     is_latest: bool | None = True
     document_id: str | None = None
     file_extension: str | None = None
+    domain: str | None = None
+    model_number: str | None = None
+    manufacturer: str | None = None
 
     def __post_init__(self) -> None:
+        if self.domain is not None and self.domain not in DOMAINS:
+            raise DocumentRetrievalError("Invalid document domain")
         for field_name in (
             "project",
             "equipment",
@@ -61,6 +67,8 @@ class DocumentSearchFilters:
             "document_status",
             "document_id",
             "file_extension",
+            "model_number",
+            "manufacturer",
         ):
             value = getattr(self, field_name)
             if value is not None and (
@@ -77,7 +85,10 @@ class DocumentSearchFilters:
         for field_name in self.__dataclass_fields__:
             value = getattr(self, field_name)
             if value is not None:
-                values.append({field_name: value})
+                if field_name == "document_id":
+                    values.append({"$or": [{"document_id": value}, {"family_id": value}]})
+                else:
+                    values.append({field_name: value})
         if not values:
             return None
         if len(values) == 1:
