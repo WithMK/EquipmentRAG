@@ -20,6 +20,7 @@ from app.embedding.embedding_service import LocalEmbeddingService
 from app.evaluation import EvaluationError, contains_text, dataset_digest, search_settings
 from app.llm.base import ChatMessage, LlmError
 from app.llm.factory import create_llm_client
+from app.llm.llama_client import TokenBudgetExceeded
 from app.quality import _hits, compare, load_cases, score, summarize
 from app.rag_service import RagService
 from app.retrieval.document_retriever import DocumentRetriever
@@ -78,9 +79,8 @@ def _close_reader(reader):
         reader._vector_store.close()
 
 
-def _application(config, mode, stack):
-    # Share one embedding model and one reranker across document/code/all cases.
-    embedding = LocalEmbeddingService(config.embedding)
+def _application(config, mode, stack, embedding):
+    # Share one reranker across document/code/all cases for this search profile.
     search = config.search
     store = reranker = None
     if search.mode == "hybrid" and search.lexical_backend == "sqlite_fts5":
@@ -135,7 +135,7 @@ def _preflight(config, cases, reader_env, answers):
     return auth, hashlib.sha256(json.dumps(scope).encode()).hexdigest()
 
 
-def _answer(app, auth, client, case, data):
+def _answer(app, auth, client, case, data, answer_tokens):
     """Exercise an external agent's compressed evidence contract and citation verifier."""
     if data["status"] != "SUCCESS" or data["policy"]["warnings"]:
         return {"passed": False, "issues": ["context_unavailable"]}
@@ -146,7 +146,9 @@ def _answer(app, auth, client, case, data):
                                        ensure_ascii=False, separators=(",", ":"))),
     )
     try:
-        response = client.chat(messages, temperature=0, max_tokens=512)
+        response = client.chat(messages, temperature=0, max_tokens=answer_tokens)
+    except TokenBudgetExceeded:
+        return {"passed": False, "issues": ["token_budget_exceeded"]}
     except LlmError as exc:
         raise EvaluationError(f"Answer provider failed for case {case.case_id}") from exc
     answer = response.content
@@ -170,11 +172,11 @@ def _answer(app, auth, client, case, data):
                 usage=asdict(response.usage) if response.usage else None)
 
 
-def _run_profile(config, mode, cases, auth, budget, top_k, answers, warmup):
+def _run_profile(config, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding):
     rows = []
     with ExitStack() as stack:
-        app = _application(config, mode, stack)
-        client = create_llm_client(config.llm) if answers else None
+        app = _application(config, mode, stack, embedding)
+        client = create_llm_client(config.llm) if answer_tokens else None
         warmed = set()
         for case in cases:
             k = case.top_k or top_k
@@ -187,7 +189,7 @@ def _run_profile(config, mode, cases, auth, budget, top_k, answers, warmup):
             result = app.dispatch("POST", "/v1/context", request, auth)[1]
             row = score(case, app.candidates, result, (perf_counter() - started) * 1000, k)
             if client and case.status == "SUCCESS" and not case.warnings:
-                row["answer"] = _answer(app, auth, client, case, result)
+                row["answer"] = _answer(app, auth, client, case, result, answer_tokens)
                 if not row["answer"]["passed"]:
                     row["reasons"].append("answer_failed")
             rows.append(row)
@@ -208,6 +210,8 @@ def _previous(path, report, modes, cases, top_k):
         for key in ("format", "dataset_sha256", "scope_sha256", "answers"):
             if old[key] != report[key]:
                 raise EvaluationError(f"Baseline {key} mismatch")
+        if report["answers"] and old.get("answer_tokens", 512) != report["answer_tokens"]:
+            raise EvaluationError("Baseline answer_tokens mismatch")
         previous = {mode: old["profiles"][mode]["cases"] for mode in modes}
         expected = [(c.case_id, c.top_k or top_k, len(c.expected)) for c in cases]
         for rows in previous.values():
@@ -219,7 +223,14 @@ def _previous(path, report, modes, cases, top_k):
 
 
 def run(config, path, *, modes=("configured",), budget=Budget(), top_k=5, reader_env=None,
-        answers=False, warmup=False, baseline=None):
+        answers=False, warmup=False, baseline=None, answer_tokens=None):
+    if answer_tokens is not None and (not answers or type(answer_tokens) is not int or answer_tokens < 1):
+        raise EvaluationError("Positive --answer-tokens requires --answers")
+    if answers:
+        if config.llm.context_tokens:
+            answer_tokens = min(answer_tokens or config.llm.output_tokens, config.llm.output_tokens)
+        else:
+            answer_tokens = answer_tokens or 512
     if not modes or len(set(modes)) != len(modes) or not set(modes) <= set(MODES):
         raise EvaluationError("Choose distinct search modes")
     if type(top_k) is not int or not 1 <= top_k <= 100:
@@ -234,9 +245,15 @@ def run(config, path, *, modes=("configured",), budget=Budget(), top_k=5, reader
                   chunk_size_and_overlap=chunking,
                   scope_sha256=scope, generation=config.generation_id, answers=answers, warmup=warmup,
                   budget=asdict(budget), profiles={})
+    if answers:
+        report["answer_tokens"] = answer_tokens
     previous = _previous(baseline, report, modes, cases, top_k)
+    # Keep the lazy model alive while individual Chroma/FTS readers are closed.
+    embedding = LocalEmbeddingService.shared(config.embedding)
     for mode, cfg in profiles.items():
-        profile = _run_profile(cfg, mode, cases, auth, budget, top_k, answers, warmup)
+        profile = _run_profile(cfg, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding)
+        if config.embedding.vram_limit_mib and embedding.is_loaded and mode != "lexical":
+            profile["embedding"] = embedding.resource_status()
         if mode in previous:
             try:
                 profile["comparison"] = compare(previous[mode], profile["cases"])
@@ -257,6 +274,7 @@ def add_arguments(parser):
     parser.add_argument("--no-compression", action="store_true")
     parser.add_argument("--warmup", action="store_true", help="One untimed context request per source type")
     parser.add_argument("--reader-env", help="Approved environment variable name, never a credential")
+    parser.add_argument("--answer-tokens", type=int, help="Generation limit for --answers, separate from evidence")
     parser.add_argument("--answers", action="store_true", help="Send selected context to the configured LLM")
     parser.add_argument("--baseline", help="Prior quality JSON with the same dataset, scope and modes")
     parser.add_argument("--fail-on-regression", action="store_true")
@@ -285,7 +303,8 @@ def command(args):
     budget = Budget(max_sources=args.max_sources, max_tokens=args.max_tokens, max_chars=args.max_chars,
                     compression=not args.no_compression)
     report = run(config, Path(args.dataset), modes=args.modes, budget=budget, top_k=args.top_k,
-                 reader_env=args.reader_env, answers=args.answers, warmup=args.warmup, baseline=args.baseline)
+                 reader_env=args.reader_env, answers=args.answers, answer_tokens=args.answer_tokens,
+                 warmup=args.warmup, baseline=args.baseline)
     failed = []
     for mode, profile in report["profiles"].items():
         metrics = profile["metrics"]

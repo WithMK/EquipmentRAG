@@ -104,6 +104,10 @@ read_access:
             with self.assertRaises(ConfigError):
                 ApiApplication(self.config)
         self.assertNotIn("equipment", self.app.dispatch("GET", "/health")[1])
+        with self.assertRaises(ApiRequestError) as restricted:
+            self.app.dispatch("GET", "/v1/resources", authorization=self.doc)
+        self.assertEqual(restricted.exception.status, 404)
+        self.denied("/v1/context", {"query": "E-731", "used_tokens": 0}, self.mixed)
         self.denied("/v1/scope", {}, "", 401)
         self.denied("/v1/retrieve", self.request, "Bearer wrong", 401)
         self.denied("/v1/retrieve", dict(self.request, source_type="all"), self.doc)
@@ -224,6 +228,25 @@ read_access:
         for request in (dict(self.request, filters={"document": {"revision": "r1"}}),
                         dict(self.request, query="E-992")):
             self.assertEqual(self.app.dispatch("POST", "/v1/retrieve", request, self.doc)[1]["sources"], [])
+
+    def test_quality_shares_model_across_published_search_modes(self):
+        import weakref
+        from app.quality_run import run
+
+        queries = []
+        def embed(service, query):
+            if queries:
+                self.assertIs(queries[0](), service)
+            queries.append(weakref.ref(service))
+            return [0., 1., 0.]
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(LocalEmbeddingService, "embed_query", embed):
+            path = Path(temp) / "cases.jsonl"
+            path.write_text('{"id":"one","query":"E-731","source_type":"document",'
+                            '"expected":[{"document_id":"pressure","contains":"E-731"}]}', encoding="utf8")
+            result = run(self.config, path, reader_env="LAB_DOC", modes=("semantic", "hybrid"))
+        self.assertGreaterEqual(len(queries), 2)
+        self.assertEqual(set(result["profiles"]), {"semantic", "hybrid"})
 
     def test_mixed_retrieval_and_cached_reader(self):
         scope = self.app.dispatch("POST", "/v1/scope", {}, self.mixed)[1]["scope"]

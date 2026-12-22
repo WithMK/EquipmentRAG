@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from dataclasses import replace
 import ipaddress
 import json
 import os
@@ -26,7 +27,9 @@ from app.retrieval.terms import expand_aliases
 from app.index_guard import check_read
 from app.knowledge import DOMAINS, preferences, policy_warnings
 from app.operations import ApiRequestError, PublicationLock, WorkPool
-from app.llm.base import ChatMessage
+from app.embedding.embedding_service import LocalEmbeddingService
+from app.llm.base import ChatMessage, LlmError
+from app.llm.factory import create_llm_client
 from app.rag_service import RagAnswer, RagError, RagService, RagSource, UnifiedSearchFilters
 from app.retrieval.document_retriever import DocumentSearchFilters
 from app.search import CodeSearchFilters
@@ -168,6 +171,13 @@ class ApiApplication:
                 raise IngestionError('Ingestion endpoint not found', 404)
             except IngestionError as exc:
                 raise ApiRequestError(str(exc), status=exc.status) from exc
+        if route == "/v1/resources" and method == "GET" and not self._config.read_access:
+            llm = self._config.llm
+            return 200, {
+                "embedding": LocalEmbeddingService.shared(self._config.embedding).resource_status(),
+                "llm": (dict(context_tokens=llm.context_tokens, output_tokens=llm.output_tokens,
+                             safety_tokens=llm.safety_tokens) if llm.context_tokens else None),
+            }
         if route == "/health":
             if method != "GET":
                 raise ApiRequestError(
@@ -261,8 +271,9 @@ class ApiApplication:
         answering = route == "/v1/answer"
         with self._work.admit(owner, request_id, answering) as ticket:
             if route == "/v1/context":
-                with ticket.acquire(self._request_lock.lock):
-                    return 200, self._agent_context(payload, source_type, filters, top_k, owner, scope, ticket)
+                if "used_tokens" in payload and grant and not grant.allow_answer:
+                    raise ApiRequestError("Tokenizer access requires answer permission", status=403)
+                return 200, self._agent_context(payload, source_type, filters, top_k, owner, scope, ticket)
             try:
                 data, sources = self._execute(
                     payload, source_type, filters, top_k, include_content, answering, ticket, probe, scope
@@ -301,7 +312,7 @@ class ApiApplication:
 
     def _agent_context(self, payload, kind, filters, top_k, owner, scope, ticket):
         keys = {"max_sources", "max_tokens", "max_chars", "compression"}
-        _reject_unknown_keys(payload, keys | {"query", "source_type", "filters", "top_k", "history"})
+        _reject_unknown_keys(payload, keys | {"query", "source_type", "filters", "top_k", "history", "used_tokens"})
         history = _boolean(payload.get("history", False), "history")
         if history:
             if scope:
@@ -312,33 +323,64 @@ class ApiApplication:
         query = _required_string(payload.get("query"), "query")
         if len(query) > 4096:
             raise ApiRequestError("Agent query exceeds 4096 characters")
-        self._check_index_consistency(kind, filters)
-        if self._config.generation_id:
-            self._probe_storage()
-        service = self._service(kind)
-        issue = None
-        if isinstance(service, RagService):
-            sources, issue = service.retrieve_with_status(query, top_k=top_k, filters=filters)
-        else:
-            sources = service.retrieve(query, top_k=top_k, filters=filters)
-        ticket.check()
-        if scope and any(not in_scope(s, filters, kind) for s in sources):
-            raise ApiRequestError("Outside approved read scope", status=403)
-        if history and any(s.source_type != "document" or s.document_id != filters.document_id
-                           or s.revision != filters.revision for s in sources):
-            raise ApiRequestError("Historical edition mismatch", status=409)
-        result, originals = self._select_context(
-            expand_aliases(query, self._config.search.term_aliases), sources, budget, issue=issue, history=history
-        )
+        used = payload.get("used_tokens")
+        llm = self._config.llm
+        if "used_tokens" in payload and (type(used) is not int or used < 0 or not llm.context_tokens):
+            raise ApiRequestError("used_tokens requires a nonnegative integer and managed llama.cpp")
+        with ticket.acquire(self._request_lock.lock):
+            epoch = self._request_lock.epoch
+            self._check_index_consistency(kind, filters)
+            if self._config.generation_id:
+                self._probe_storage()
+            service = self._service(kind)
+            issue = None
+            if isinstance(service, RagService):
+                sources, issue = service.retrieve_with_status(query, top_k=top_k, filters=filters)
+            else:
+                sources = service.retrieve(query, top_k=top_k, filters=filters)
+            ticket.check()
+            if scope and any(not in_scope(s, filters, kind) for s in sources):
+                raise ApiRequestError("Outside approved read scope", status=403)
+            if history and any(s.source_type != "document" or s.document_id != filters.document_id
+                               or s.revision != filters.revision for s in sources):
+                raise ApiRequestError("Historical edition mismatch", status=409)
+        # Tokenization can block. Keep index writers free, then revalidate
+        # the publication epoch before exposing or caching evidence.
+        counter = None
+        try:
+            if used is not None:
+                client = create_llm_client(llm)
+                capacity = client.context_limit()
+                available = capacity - used - llm.output_tokens - llm.safety_tokens
+                if available <= 0:
+                    raise ApiRequestError("No evidence budget remains", status=413)
+                budget = replace(budget, max_tokens=min(budget.max_tokens, available))
+
+                def counter(text):
+                    ticket.check()
+                    return client.count_tokens(text)
+
+            result, originals = self._select_context(
+                expand_aliases(query, self._config.search.term_aliases), sources, budget,
+                issue=issue, history=history, token_counter=counter,
+            )
+        except LlmError as exc:
+            raise ApiRequestError("llama.cpp token counter unavailable", status=503) from exc
+        if used is not None:
+            result["stats"].update(context_limit=capacity, used_tokens=used, evidence_limit=budget.max_tokens,
+                                   output_tokens=llm.output_tokens, safety_tokens=llm.safety_tokens)
         result["scope"] = scope
         binding = scope or {}
         build, commit = binding.get("software_build", ""), binding.get("source_commit", "")
         result["policy"] = _search_policy(query, originals.values(), binding)
-        if originals:
-            if history:
-                result["status"] = "HISTORICAL_REFERENCE"
-            self._evidence.save(result["retrieval_id"], owner, self._request_lock.epoch, kind, filters, query,
-                                originals, build=build, commit=commit, history=history)
+        with ticket.acquire(self._request_lock.lock):
+            if epoch != self._request_lock.epoch:
+                raise ApiRequestError("Index changed during selection. Retry.", status=503)
+            if originals:
+                if history:
+                    result["status"] = "HISTORICAL_REFERENCE"
+                self._evidence.save(result["retrieval_id"], owner, self._request_lock.epoch, kind, filters, query,
+                                    originals, build=build, commit=commit, history=history)
         return result
 
     @staticmethod

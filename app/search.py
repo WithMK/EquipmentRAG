@@ -110,7 +110,7 @@ class SemanticCodeSearch:
         vector_store: VectorSearchProvider | None = None,
     ) -> None:
         self._config = config
-        self._embedding = embedding or LocalEmbeddingService(config.embedding)
+        self._embedding = embedding or LocalEmbeddingService.shared(config.embedding)
         self._vector_store = vector_store
 
     def search(

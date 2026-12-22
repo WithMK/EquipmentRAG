@@ -136,7 +136,7 @@ class IncrementalSourceIndexer:
             config.source.chunk_size,
             config.source.chunk_overlap,
         )
-        self._embedding = embedding or LocalEmbeddingService(config.embedding)
+        self._embedding = embedding or LocalEmbeddingService.shared(config.embedding)
         self._vector_store = vector_store
         self._lexical_store = lexical_store
         self._state_path = state_path or _default_state_path(config)

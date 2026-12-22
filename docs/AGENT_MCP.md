@@ -151,6 +151,10 @@ py -3.12 -m pip download --only-binary=:all: -r requirements-mcp.txt -d wheelhou
   근거 ID와 출처를 포함한 `sources` 배열의 공백 없는 JSON을 기준으로 ASCII 3자당 1토큰(올림),
   나머지 문자당 2토큰을 계산한다. 실제 모델 토큰 수와 MCP 응답 전체 크기는 다를 수 있다.
   한도를 넘는 항목은 중간에서 자르지 않고 건너뛴다.
+- [관리형 llama.cpp 설정](PHASE71_RESOURCES.md)에서만 선택 인자 `used_tokens`를 지원한다.
+  이번 근거 배열을 제외한 전체 입력 토큰 수를 전달하면 서버가 출력과 여유 공간을 먼저 확보하고
+  모델 토크나이저로 근거를 선별한다. 보호 모드에서는 답변 권한이 필요하다.
+  `stats.model_tokens`가 실제 근거 배열의 토큰 수이며 `estimated_tokens`는 기존 추정치다.
 - `stats`의 `candidate_count`, `candidate_chars`는 선별기에 도달한 후보 기준이다.
   `selected_original_chars`와 `returned_chars`를 비교하면 선택된 본문의 압축 효과를 볼 수 있다.
   `context_chars`와 `estimated_tokens`는 출처까지 포함한다.

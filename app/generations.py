@@ -132,7 +132,7 @@ def build(config: AppConfig, source_type="all", *, embedding=None):
     if len(kinds) == 2 and config.document.collection_name == config.chromadb.collection_name:
         raise ConfigError("Code and document collections must differ")
     folder.mkdir(parents=True, exist_ok=False)
-    model = embedding or LocalEmbeddingService(staged.embedding)
+    model = embedding or LocalEmbeddingService.shared(staged.embedding)
     lexical = (SQLiteFtsStore(staged.search.lexical_path)
                if staged.search.lexical_backend == "sqlite_fts5" else None)
     try:

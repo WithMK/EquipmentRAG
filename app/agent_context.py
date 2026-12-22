@@ -1,4 +1,4 @@
-"""Extractive evidence for agents. No model calls or persistent index changes."""
+"""Extractive evidence for agents. Optional tokenizer, no generation or persistent index changes."""
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -85,12 +85,13 @@ def context_size(items):
     return len(data), (ascii_count + 2) // 3 + 2 * (len(data) - ascii_count)
 
 
-def select_context(query, sources, budget: Budget, *, issue=None, history=False):
+def select_context(query, sources, budget: Budget, *, issue=None, history=False, token_counter=None):
     """Return public excerpts and exactly the corresponding original chunks."""
     requested = alarms(query)
     retrieval_id = uuid4().hex
     terms, ids = query_terms(query), exact_terms(query)
     selected, originals = [], {}
+    measured = 0
     seen = set()
     before = sum(len(s.code) for s in sources)
     issue = issue or context_issue(sources, by_unit=True, history=history)
@@ -136,9 +137,15 @@ def select_context(query, sources, budget: Budget, *, issue=None, history=False)
                                                       "compressed", "text", "code")))
         if key in seen:
             continue
-        chars, tokens = context_size([*selected, item])
-        if chars > budget.max_chars or tokens > budget.max_tokens:
+        candidate = [*selected, item]
+        chars, tokens = context_size(candidate)
+        if chars > budget.max_chars:
             continue
+        if token_counter:
+            tokens = token_counter(json.dumps(candidate, ensure_ascii=False, separators=(",", ":")))
+        if tokens > budget.max_tokens:
+            continue
+        measured = tokens
         if not source.source_id or source.source_id in originals:
             raise ApiRequestError("Invalid source identifiers", status=503)
         selected.append(item)
@@ -161,6 +168,8 @@ def select_context(query, sources, budget: Budget, *, issue=None, history=False)
             "context_chars": chars, "estimated_tokens": tokens,
         },
     }
+    if token_counter:
+        data["stats"]["model_tokens"] = measured if selected else 0
     return data, originals
 
 

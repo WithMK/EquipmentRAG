@@ -18,6 +18,7 @@ from app.evidence import HOLDS, alarm_hits, answer_issue, context_issue, support
 from app.embedding.embedding_service import LocalEmbeddingService
 from app.llm.base import ChatMessage, LlmClient, LlmError, LlmResponse, LlmUsage
 from app.llm.factory import create_llm_client
+from app.llm.llama_client import TokenBudgetExceeded, TokenCounterUnavailable
 from app.models.document_models import DocumentChunkMetadata
 from app.retrieval.terms import (
     alarms, exact_hit, exact_terms as _exact_terms, expand_aliases, query_terms, words,
@@ -320,7 +321,7 @@ class RagService:
                         "all mode requires code_search and document_search providers"
                     )
                 shared_embedding = (
-                    LocalEmbeddingService(config.embedding)
+                    LocalEmbeddingService.shared(config.embedding)
                     if code_search is None or document_search is None
                     else None
                 )
@@ -438,6 +439,10 @@ class RagService:
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
+        except TokenBudgetExceeded:
+            return _hold(normalized_question, sources, "token_budget_exceeded")
+        except TokenCounterUnavailable:
+            return _hold(normalized_question, sources, "token_counter_unavailable")
         except LlmError:
             return _hold(normalized_question, sources, "llm_unavailable")
         except Exception as exc:

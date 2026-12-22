@@ -18,11 +18,19 @@ class LlamaCppError(LlmError):
     """Raised when the local llama.cpp API cannot complete a request."""
 
 
+class TokenBudgetExceeded(LlamaCppError):
+    """The complete prompt cannot fit while preserving the output reserve."""
+
+
+class TokenCounterUnavailable(LlamaCppError):
+    """The configured server did not provide valid token accounting."""
+
+
 class HttpPostTransport(Protocol):
     def __call__(
         self,
         url: str,
-        body: bytes,
+        body: bytes | None,
         headers: Mapping[str, str],
         timeout: float,
     ) -> bytes: ...
@@ -52,6 +60,51 @@ class LlamaCppClient:
     def endpoint(self) -> str:
         return f"{self._config.base_url.rstrip('/')}/chat/completions"
 
+    def _headers(self):
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self._api_key is not None:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return headers
+
+    def _auxiliary(self, path, payload=None):
+        root = self._config.base_url.rstrip("/").removesuffix("/v1")
+        try:
+            body = None if payload is None else json.dumps(payload, ensure_ascii=False).encode()
+            raw = self._transport(root + path, body, self._headers(), min(10, self._config.request_timeout_seconds))
+            result = json.loads(raw)
+            if isinstance(result, dict) and not result.get("error"):
+                return result
+        except Exception as exc:
+            raise TokenCounterUnavailable(f"llama.cpp {path} unavailable") from exc
+        raise TokenCounterUnavailable(f"Invalid llama.cpp {path} response")
+
+    def context_limit(self) -> int:
+        """Use the deployed per-slot context, never the training context."""
+        settings = self._auxiliary("/props").get("default_generation_settings")
+        capacity = settings.get("n_ctx") if isinstance(settings, dict) else None
+        if type(capacity) is not int or capacity <= 0:
+            raise TokenCounterUnavailable("Missing llama.cpp slot context")
+        return min(capacity, self._config.context_tokens or capacity)
+
+    def count_tokens(self, text: str, *, prompt: bool = False) -> int:
+        data = self._auxiliary("/tokenize", {"content": text, "add_special": prompt, "parse_special": True})
+        tokens = data.get("tokens")
+        if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
+            raise TokenCounterUnavailable("Invalid llama.cpp tokens")
+        return len(tokens)
+
+    def _output_limit(self, messages, requested):
+        output = min(requested or self._config.output_tokens, self._config.output_tokens)
+        available = self.context_limit() - output - self._config.safety_tokens
+        if available <= 0:
+            raise TokenBudgetExceeded("No room for input in this slot")
+        prompt = self._auxiliary("/apply-template", {"messages": messages}).get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise TokenCounterUnavailable("Invalid llama.cpp chat template")
+        if self.count_tokens(prompt, prompt=True) > available:
+            raise TokenBudgetExceeded("Prompt exceeds input budget")
+        return output
+
     def chat(
         self,
         messages: Sequence[ChatMessage],
@@ -67,13 +120,12 @@ class LlamaCppClient:
             "temperature": temperature,
             "stream": False,
         }
+        if self._config.context_tokens is not None:
+            max_tokens = self._output_limit(payload["messages"], max_tokens)
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
 
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if self._api_key is not None:
-            headers["Authorization"] = f"Bearer {self._api_key}"
-
+        headers = self._headers()
         try:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             response_body = self._transport(
@@ -117,11 +169,11 @@ def _validate_generation_options(
 
 def _post_json(
     url: str,
-    body: bytes,
+    body: bytes | None,
     headers: Mapping[str, str],
     timeout: float,
 ) -> bytes:
-    request = Request(url, data=body, headers=dict(headers), method="POST")
+    request = Request(url, data=body, headers=dict(headers), method="GET" if body is None else "POST")
     try:
         with urlopen(request, timeout=timeout) as response:
             return response.read()

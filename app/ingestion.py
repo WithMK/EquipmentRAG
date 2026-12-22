@@ -242,15 +242,22 @@ class IngestionWorker:
         # An existing journal must never report ready against another index/model.
         from dataclasses import asdict
         binding = json.dumps({'chroma': asdict(config.chromadb), 'document': asdict(config.document),
-                              'embedding': asdict(config.embedding), 'equipment': config.equipment.name,
+                              'embedding': {'model_path': config.embedding.model_path,
+                                            'normalize_embeddings': config.embedding.normalize_embeddings}, 'equipment': config.equipment.name,
                               'lexical_backend': config.search.lexical_backend, 'lexical_path': config.search.lexical_path,
                               'visual': asdict(config.visual) if config.visual else None},
                              default=str, sort_keys=True)
         with closing(self.store.connect()) as db, db:
             db.execute('CREATE TABLE IF NOT EXISTS binding (value TEXT NOT NULL)')
             old = db.execute('SELECT value FROM binding').fetchone()
-            if old and old[0] != binding:
-                raise IngestionError('Ingestion configuration changed; restore the original index/model configuration')
+            if old:
+                # Legacy journals also stored execution settings. Switching batch
+                # size or CPU/GPU does not change the index or model identity.
+                previous = json.loads(old[0])
+                for key in ("device", "batch_size"):
+                    previous["embedding"].pop(key, None)
+                if previous != json.loads(binding):
+                    raise IngestionError('Ingestion configuration changed; restore the original index/model configuration')
             if not old:
                 db.execute('INSERT INTO binding VALUES(?)', (binding,))
         self.indexer = indexer

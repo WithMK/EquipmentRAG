@@ -42,7 +42,10 @@ def configure(root):
         raise ValueError("Invalid launcher options")
     if CFG.generation_root or CFG.read_access or not CFG.document or not CFG.document.enabled:
         raise ValueError("Use a dedicated managed document instance without published generations")
-    if CFG.llm.provider != "ollama" or CFG.llm.base_url != "http://127.0.0.1:11445/api" or PORT == 11445:
+    if CFG.llm.provider == "llama_cpp":
+        if CFG.llm.base_url != "http://127.0.0.1:8000/v1" or PORT == 8000:
+            raise ValueError("Expected external loopback llama-server on port 8000")
+    elif CFG.llm.base_url != "http://127.0.0.1:11445/api" or PORT == 11445:
         raise ValueError("Expected dedicated loopback Ollama on port 11445")
     for target in (CFG.chromadb.path, CFG.search.lexical_path, CFG.logging.path,
                    ROOT / "db/ingestion", ROOT / "state", ROOT / "logs", ROOT / "cache"):
@@ -203,7 +206,7 @@ def run_server():
     from app.document_indexer import IncrementalDocumentIndexer
     from app.rag_service import LocalEmbeddingService, DocumentRetriever, SemanticCodeSearch, RagService
     cfg = CFG
-    embedding = LocalEmbeddingService(cfg.embedding)
+    embedding = LocalEmbeddingService.shared(cfg.embedding)
 
     def service(config, source_type):
         return RagService(config, source_type=source_type,
@@ -252,6 +255,16 @@ def serve():
         lock.seek(0)
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         (STATE / "stop.request").unlink(missing_ok=True)
+        if CFG.llm.provider == "llama_cpp":
+            # The operator owns llama-server. Never launch or stop a second LLM.
+            pid = STATE / "service.pid"
+            pid.write_text(str(os.getpid()))
+            try:
+                run_server()
+            finally:
+                pid.unlink(missing_ok=True)
+                (STATE / "stop.request").unlink(missing_ok=True)
+            return
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 11445))
         binary = Path(os.environ["LOCALAPPDATA"]) / "Programs/Ollama/ollama.exe"
@@ -316,7 +329,7 @@ def main(command):
     if command not in ("start", "index"):
         raise ValueError(command)
     if not online():
-        print("로컬 Ollama 및 EquipmentRAG 시작 중...", flush=True)
+        print("EquipmentRAG 시작 중...", flush=True)
         with open("logs/server.log", "ab") as log:
             proc = subprocess.Popen([sys.executable, "-I", "-u", "-X", "utf8", __file__, "serve"],
                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, creationflags=HIDDEN)

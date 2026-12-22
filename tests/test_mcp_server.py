@@ -91,6 +91,18 @@ class McpTests(unittest.IsolatedAsyncioTestCase):
                 _, result = await server.call_tool("search_knowledge", {"query": "test"})
                 self.assertEqual(result, {"status": expected})
 
+    async def test_context_usage_is_forwarded_only_when_supplied(self):
+        import httpx
+        from app.mcp_server import build_server
+        server = build_server("http://127.0.0.1:8765", "", local=True)
+        with patch.object(httpx.AsyncClient, "post", return_value=httpx.Response(
+                200, json={"status": "SUCCESS"})) as post:
+            await server.call_tool("search_knowledge", {"query": "test"})
+            self.assertNotIn("used_tokens", post.call_args.kwargs["json"])
+            for used in (0, 27000):
+                await server.call_tool("search_knowledge", {"query": "test", "used_tokens": used})
+                self.assertEqual(post.call_args.kwargs["json"]["used_tokens"], used)
+
     async def test_verify_requires_a_bound_complete_response(self):
         import httpx
         from app.mcp_server import build_server
