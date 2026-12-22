@@ -60,6 +60,9 @@ class EmbeddingConfig:
     batch_size: int
     device: str | None
     normalize_embeddings: bool
+    precision: str = "auto"
+    vram_limit_mib: int | None = None
+    cpu_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -91,6 +94,9 @@ class LlmConfig:
     base_url: str
     model: str
     request_timeout_seconds: int
+    context_tokens: int | None = None
+    output_tokens: int = 4096
+    safety_tokens: int = 1024
 
 
 @dataclass(frozen=True)
@@ -377,6 +383,24 @@ def load_config(
     if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
         raise ConfigError("'logging.level' is invalid")
 
+    device = _optional_string(embedding, "device", "embedding")
+    precision = embedding.get("precision", "auto")
+    if precision not in ("auto", "float16"):
+        raise ConfigError("embedding.precision must be auto or float16")
+    limit = _positive_int(embedding, "vram_limit_mib", "embedding") if "vram_limit_mib" in embedding else None
+    fallback = _boolean(embedding, "cpu_fallback", "embedding") if "cpu_fallback" in embedding else False
+    if (limit or fallback or precision != "auto") and not re.fullmatch(r"cuda(?::[0-9]+)?", device or ""):
+        raise ConfigError("GPU options require embedding.device cuda or cuda:N")
+
+    context = _positive_int(llm, "context_tokens", "llm") if "context_tokens" in llm else None
+    output = _optional_positive_int(llm, "output_tokens", "llm", 4096)
+    safety = _non_negative_int(llm, "safety_tokens", "llm") if "safety_tokens" in llm else 1024
+    if context is not None:
+        if provider != "llama_cpp" or context <= output + safety:
+            raise ConfigError("llm.context_tokens requires llama_cpp and space for input after output and safety")
+    elif "output_tokens" in llm or "safety_tokens" in llm:
+        raise ConfigError("Set llm.context_tokens to enable token management")
+
     root = _optional_string(parsed, "generation_root", "config")
     config = AppConfig(
         read_access=_read_grants(parsed),
@@ -395,7 +419,7 @@ def load_config(
                 _required_string(embedding, "model_path", "embedding"), project_root
             ),
             batch_size=_positive_int(embedding, "batch_size", "embedding"),
-            device=_optional_string(embedding, "device", "embedding"),
+            device=device, precision=precision, vram_limit_mib=limit, cpu_fallback=fallback,
             normalize_embeddings=_boolean(
                 embedding, "normalize_embeddings", "embedding"
             ),
@@ -407,6 +431,7 @@ def load_config(
         search=_build_search_config(search, project_root),
         llm=LlmConfig(
             provider=provider,
+            context_tokens=context, output_tokens=output, safety_tokens=safety,
             base_url=_required_string(llm, "base_url", "llm").rstrip("/"),
             model=_required_string(llm, "model", "llm"),
             request_timeout_seconds=_positive_int(

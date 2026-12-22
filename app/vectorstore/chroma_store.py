@@ -519,7 +519,7 @@ def main() -> int:
     from app.embedding.embedding_service import LocalEmbeddingService
 
     config = load_config(args.config)
-    embedding = LocalEmbeddingService(config.embedding)
+    embedding = LocalEmbeddingService.shared(config.embedding)
     embedding.load()
     store = PersistentChromaStore(config.chromadb, embedding.dimension)
 

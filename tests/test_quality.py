@@ -131,6 +131,7 @@ class QualityTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(EvaluationError):
                 load_cases(self.write({**self.examples[0], **changes}))
         for flags in (("--min-context-recall", "nan"), ("--max-p95-ms", "-1"), ("--max-tokens", "0"),
+                      ("--answer-tokens", "20"), ("--answers", "--answer-tokens", "0"),
                       ("--min-answer-pass-rate", ".6"), ("--reader-env", "MY_KEY"), ("--top-k", "101")):
             self.assertEqual(self.cli(*flags)[0], 2)
         with self.assertRaisesRegex(EvaluationError, "reranker"):
@@ -143,6 +144,7 @@ class QualityTests(unittest.TestCase):
         with patch("app.quality_run.create_llm_client", return_value=client):
             result = self.execute(answers=True)
         client.chat.assert_called_once()
+        self.assertEqual(client.chat.call_args.kwargs["max_tokens"], 512)
         self.assertEqual(result["metrics"]["answer_cases"], 1)
         self.assertEqual(result["metrics"]["answer_pass_rate"], 1, result)
         self.assertEqual(result["cases"][0]["answer"]["usage"]["prompt_tokens"], 100)
@@ -150,10 +152,28 @@ class QualityTests(unittest.TestCase):
         self.assertNotIn("answer_contains", client.chat.call_args.args[0][1].content)
         client.chat.return_value = LlmResponse("Sensor [S9]", "demo", "stop")
         with patch("app.quality_run.create_llm_client", return_value=client):
-            rejected = self.execute(answers=True)["cases"][0]["answer"]
+            rejected = self.execute(answers=True, answer_tokens=2048)["cases"][0]["answer"]
+        self.assertEqual(client.chat.call_args.kwargs["max_tokens"], 2048)
         self.assertFalse(rejected["passed"])
         self.assertIn("INVALID_CITATION", rejected["issues"])
         self.assertIn("missing_phrase", rejected["issues"])
+
+    def test_managed_output_is_capped_and_recorded_for_comparison(self):
+        from dataclasses import replace
+        from app.llm.llama_client import TokenBudgetExceeded
+
+        self.write(self.examples[9])
+        managed = replace(self.cfg, llm=replace(self.cfg.llm, provider="llama_cpp", context_tokens=32768))
+        with patch("app.quality_run.create_llm_client") as factory:
+            factory.return_value.chat.side_effect = TokenBudgetExceeded("too long")
+            report = run(managed, self.data, modes=("lexical",), answers=True, answer_tokens=8000)
+            self.assertEqual(report["answer_tokens"], 4096)
+            self.assertEqual(factory.return_value.chat.call_args.kwargs["max_tokens"], 4096)
+            row = report["profiles"]["lexical"]["cases"][0]
+            self.assertEqual(row["answer"]["issues"], ["token_budget_exceeded"])
+            self.output.write_text(json.dumps(report), encoding="utf8")
+            with self.assertRaisesRegex(EvaluationError, "answer_tokens"):
+                run(managed, self.data, modes=("lexical",), answers=True, answer_tokens=2048, baseline=self.output)
 
     def test_numeric_and_alarm_boundaries(self):
         self.assertTrue(contains_text("Table로 1개씩\n이송", "1개씩 이송"))

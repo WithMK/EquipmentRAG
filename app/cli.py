@@ -69,6 +69,11 @@ def build_status(config: AppConfig) -> dict[str, object]:
         "embedding_model": {
             "path": str(config.embedding.model_path),
             "exists": config.embedding.model_path.is_dir(),
+            "device": config.embedding.device,
+            "precision": config.embedding.precision,
+            "batch_size": config.embedding.batch_size,
+            "vram_limit_mib": config.embedding.vram_limit_mib,
+            "cpu_fallback": config.embedding.cpu_fallback,
         },
         "chromadb": {
             "path": str(config.chromadb.path),
@@ -82,6 +87,8 @@ def build_status(config: AppConfig) -> dict[str, object]:
             "provider": config.llm.provider,
             "base_url": config.llm.base_url,
             "model": config.llm.model,
+            **({"context_tokens": config.llm.context_tokens, "output_tokens": config.llm.output_tokens,
+                "safety_tokens": config.llm.safety_tokens} if config.llm.context_tokens else {}),
         },
         "search": {
             "mode": config.search.mode,
@@ -352,7 +359,7 @@ def _run_index(args: argparse.Namespace) -> int:
             ),
         )
 
-    shared_embedding = LocalEmbeddingService(config.embedding)
+    shared_embedding = LocalEmbeddingService.shared(config.embedding)
     if (args.source_type == "all" and not args.dry_run
             and config.document and config.document.enabled):
         # Validate all document owners before even the code index can change.

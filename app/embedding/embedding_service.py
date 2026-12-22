@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
+import os
+import tempfile
 import threading
-from dataclasses import asdict, dataclass
+import weakref
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -24,6 +28,32 @@ class EmbeddingModelInfo:
     normalize_embeddings: bool
 
 
+_registry_lock = threading.Lock()
+_services = weakref.WeakValueDictionary()
+_cuda_limits: dict[int, float] = {}
+
+
+def _gpu_lease(index: int):
+    """Exclusive per-device lock for managed EquipmentRAG processes sharing a temp directory."""
+    path = Path(tempfile.gettempdir()) / f"equipmentrag-cuda-{index}.lock"
+    stream = path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        stream.close()
+        return None
+    except OSError:
+        stream.close()
+        raise
+    return stream
+
+
 class LocalEmbeddingService:
     """Load one local Sentence Transformers model and reuse it for encoding.
 
@@ -33,11 +63,30 @@ class LocalEmbeddingService:
     calls reuse a single in-memory model instance.
     """
 
+    @classmethod
+    def shared(cls, config: EmbeddingConfig) -> LocalEmbeddingService:
+        """One lazy service per execution profile in this process, without pinning retired models."""
+        key = replace(config, model_path=config.model_path.resolve())
+        with _registry_lock:
+            service = _services.get(key)
+            if service is None:
+                service = cls(key)
+                _services[key] = service
+            return service
+
     def __init__(self, config: EmbeddingConfig) -> None:
         self._config = config
         self._model: Any | None = None
         self._dimension: int | None = None
-        self._load_lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._device = config.device
+        self._batch_size = config.batch_size
+        self._torch = None
+        self._gpu = None
+        self._fallback = None
+        self._oom_count = 0
+        self._release = None
+        self._effective_limit = None
 
     @property
     def is_loaded(self) -> bool:
@@ -55,47 +104,117 @@ class LocalEmbeddingService:
         return EmbeddingModelInfo(
             model_path=str(self._config.model_path),
             dimension=self.dimension,
-            device=self._config.device,
+            device=self._device,
             normalize_embeddings=self._config.normalize_embeddings,
         )
 
-    def load(self) -> None:
-        """Load the configured local model exactly once."""
+    def _prepare_cuda(self):
+        import torch
 
-        if self._model is not None:
+        cuda = torch.cuda
+        if not cuda.is_available():
+            self._use_cpu("cuda_unavailable")
             return
+        self._torch = torch
+        index = int(self._device.split(":")[1]) if ":" in self._device else cuda.current_device()
+        self._gpu = index
+        if self._config.vram_limit_mib:
+            lease = _gpu_lease(index)
+            if lease is None:
+                self._gpu = None
+                self._use_cpu("cuda_busy")
+                return
+            self._release = weakref.finalize(self, lease.close)
+            total = cuda.get_device_properties(index).total_memory
+            requested = self._config.vram_limit_mib * 2**20 / total
+            # PyTorch's allocator is process-wide. Never relax a tighter limit.
+            with _registry_lock:
+                getter = getattr(cuda.memory, "get_per_process_memory_fraction", None)
+                limit = min(requested, _cuda_limits.get(index, 1.0), getter(index) if getter else 1.0)
+                cuda.set_per_process_memory_fraction(limit, index)
+                _cuda_limits[index] = limit
+                self._effective_limit = round(limit * total / 2**20)
 
-        with self._load_lock:
+    def _release_gpu(self):
+        if self._release:
+            self._release()
+        self._gpu = None
+        self._effective_limit = None
+
+    def resource_status(self) -> dict:
+        """Report allocator and device-wide measurements without loading a model."""
+        with self._lock:
+            data = dict(loaded=self.is_loaded, requested_device=self._config.device,
+                        device=self._device, precision=self._config.precision if self._gpu is not None else "auto",
+                        batch_size=self._batch_size, vram_limit_mib=self._config.vram_limit_mib,
+                        effective_limit_mib=self._effective_limit, oom_count=self._oom_count, fallback=self._fallback)
+            if self._gpu is not None:
+                cuda, i = self._torch.cuda, self._gpu
+                free, total = cuda.mem_get_info(i)
+                data.update(free_mib=free // 2**20, total_mib=total // 2**20,
+                            allocated_mib=cuda.memory_allocated(i) // 2**20,
+                            reserved_mib=cuda.memory_reserved(i) // 2**20,
+                            peak_reserved_mib=cuda.max_memory_reserved(i) // 2**20)
+            return data
+
+    def _cuda_oom(self, exc):
+        if self._gpu is None:
+            return False
+        return isinstance(exc, self._torch.cuda.OutOfMemoryError) or "cuda out of memory" in str(exc).lower()
+
+    def _use_cpu(self, reason):
+        if not self._config.cpu_fallback:
+            if self._model is None:
+                self._release_gpu()
+            raise EmbeddingError(f"Embedding failed ({reason}); CPU fallback disabled")
+        self._model = None
+        if self._gpu is not None:
+            gc.collect()
+            self._torch.cuda.empty_cache()
+        self._release_gpu()
+        self._device = "cpu"
+        self._fallback = reason
+
+    def load(self) -> None:
+        with self._lock:
             if self._model is not None:
                 return
-
-            model_path = self._config.model_path.resolve(strict=False)
-            if not model_path.is_dir():
-                raise EmbeddingError(
-                    f"Local embedding model directory not found: {model_path}"
-                )
+            path = self._config.model_path.resolve()
+            if not path.is_dir():
+                raise EmbeddingError(f"Local embedding model directory not found: {path}")
 
             try:
                 from sentence_transformers import SentenceTransformer
             except ImportError as exc:
-                raise EmbeddingError(
-                    "sentence-transformers is not installed; install requirements.txt"
-                ) from exc
+                raise EmbeddingError("sentence-transformers is not installed; install requirements.txt") from exc
 
-            load_options: dict[str, Any] = {"local_files_only": True}
-            if self._config.device is not None:
-                load_options["device"] = self._config.device
-
-            try:
-                model = SentenceTransformer(str(model_path), **load_options)
-                dimension = self._read_dimension(model)
-            except Exception as exc:
-                raise EmbeddingError(
-                    f"Unable to load local embedding model: {model_path}"
-                ) from exc
-
-            self._model = model
-            self._dimension = dimension
+            while True:
+                try:
+                    if (self._device or "").startswith("cuda") and self._gpu is None:
+                        self._prepare_cuda()
+                    options: dict[str, Any] = {"local_files_only": True}
+                    if self._device is not None:
+                        options["device"] = self._device
+                    if self._gpu is not None and self._config.precision == "float16":
+                        options["model_kwargs"] = {"torch_dtype": self._torch.float16}
+                    model = SentenceTransformer(str(path), **options)
+                    dimension = self._read_dimension(model)
+                    if self._dimension is not None and self._dimension != dimension:
+                        raise EmbeddingError("Embedding dimension changed during fallback")
+                    self._dimension = dimension
+                    self._model = model
+                    return
+                except EmbeddingError:
+                    self._release_gpu()
+                    raise
+                except Exception as exc:
+                    if not self._cuda_oom(exc):
+                        self._release_gpu()
+                        raise EmbeddingError(f"Unable to load local embedding model: {path}") from exc
+                # Release the exception traceback before allocating the CPU model.
+                self._oom_count += 1
+                model = None
+                self._use_cpu("cuda_load_oom")
 
     def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
         """Embed generic text with the model's standard encoding method."""
@@ -115,27 +234,37 @@ class LocalEmbeddingService:
 
     def _embed(self, texts: Sequence[str], preferred_method: str) -> list[list[float]]:
         validated = self._validate_texts(texts)
-        self.load()
-        if self._model is None:  # pragma: no cover - defensive invariant
-            raise EmbeddingError("Embedding model is unavailable")
+        # Serialize inference with retries so indexing and search cannot both
+        # allocate activation buffers or change the active model at once.
+        with self._lock:
+            while True:
+                self.load()
+                try:
+                    return self._encode(validated, preferred_method)
+                except Exception as exc:
+                    if not self._cuda_oom(exc):
+                        raise EmbeddingError("Embedding generation failed") from exc
+                self._oom_count += 1
+                actual = min(self._batch_size, len(validated))
+                if actual > 1:
+                    self._batch_size = actual // 2
+                    self._torch.cuda.empty_cache()
+                else:
+                    self._use_cpu("cuda_encode_oom")
 
+    def _encode(self, validated, preferred_method):
         encoder: Callable[..., Any] | None = getattr(self._model, preferred_method, None)
         if not callable(encoder):
             encoder = getattr(self._model, "encode", None)
         if not callable(encoder):
             raise EmbeddingError("Embedding model does not provide an encode method")
-
-        try:
-            result = encoder(
-                validated,
-                batch_size=self._config.batch_size,
-                show_progress_bar=False,
-                convert_to_numpy=True,
-                normalize_embeddings=self._config.normalize_embeddings,
-            )
-        except Exception as exc:
-            raise EmbeddingError("Embedding generation failed") from exc
-
+        result = encoder(
+            validated,
+            batch_size=self._batch_size,
+            show_progress_bar=False,
+            convert_to_numpy=True,
+            normalize_embeddings=self._config.normalize_embeddings,
+        )
         return self._to_float_rows(result, expected_rows=len(validated))
 
     @staticmethod
@@ -203,6 +332,7 @@ def main() -> int:
         json.dumps(
             {
                 "model": asdict(service.info),
+                "resources": service.resource_status(),
                 "task": args.task,
                 "vector_length": len(vector),
                 "vector_preview": vector[:8],

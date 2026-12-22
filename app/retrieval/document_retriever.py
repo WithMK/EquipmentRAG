@@ -133,7 +133,7 @@ class DocumentRetriever:
             raise DocumentRetrievalError("Document configuration is missing")
         self._config = config
         self._document = config.document
-        self._embedding = embedding or LocalEmbeddingService(config.embedding)
+        self._embedding = embedding or LocalEmbeddingService.shared(config.embedding)
         self._vector_store = vector_store
 
     def retrieve(
