@@ -13,6 +13,7 @@ from typing import Protocol
 
 from app.config import AppConfig, ConfigError, load_config
 from app.access import in_scope
+from app.knowledge import DOMAINS, policy_warnings, preferences, rank_sources
 from app.evidence import HOLDS, alarm_hits, answer_issue, context_issue, supporting_hits
 from app.embedding.embedding_service import LocalEmbeddingService
 from app.llm.base import ChatMessage, LlmClient, LlmError, LlmResponse, LlmUsage
@@ -166,6 +167,17 @@ class RagSource:
     document_id: str = ""
     unit: str = ""
     is_latest: bool | None = None
+    domain: str = ""
+    model_number: str = ""
+    manufacturer: str = ""
+    author: str = ""
+    created_date: str = ""
+
+    def __post_init__(self):
+        if self.source_type == "code":
+            object.__setattr__(self, "domain", "code")
+        elif self.domain not in DOMAINS:
+            object.__setattr__(self, "domain", "")
 
     @classmethod
     def from_search_result(
@@ -216,7 +228,12 @@ class RagSource:
             document_status=metadata.document_status,
             equipment=metadata.equipment,
             project=metadata.project,
-            document_id=metadata.document_id,
+            document_id=metadata.family_id or metadata.document_id,
+            domain=metadata.domain,
+            manufacturer=metadata.manufacturer,
+            model_number=metadata.model_number,
+            author=metadata.author,
+            created_date=metadata.created_date,
             unit=metadata.unit,
             is_latest=metadata.is_latest,
             section=metadata.section,
@@ -342,6 +359,7 @@ class RagService:
         retrieval_query: str | None = None,
         _read_window=None,
         _checkpoint=None,
+        _deployment=None,
     ) -> RagAnswer:
         normalized_question = _validate_question(question)
         normalized_retrieval_query = (
@@ -384,6 +402,20 @@ class RagService:
         if issue:
             return _hold(normalized_question, (), issue)
         system_prompt = _system_prompt_for(self._source_type)
+        deployment = _deployment or {}
+        warnings = policy_warnings(normalized_question, sources,
+                                   deployment.get("software_build", ""), deployment.get("source_commit", ""))
+        if warnings:
+            return _hold(normalized_question, sources, warnings[0].lower())
+        if any(s.domain in DOMAINS for s in sources):
+            system_prompt += (
+                "\nWork는 협의 기록, Equipment는 설비 자료, Reference는 부품 자료, Code는 색인한 소스다."
+                " 제안과 적용 기준을 구분하고 장착 형번은 현행 설비 자료로 확인하라."
+                " 배포 근거가 없으면 색인한 코드가 현장 빌드와 같다고 단정하지 마라."
+            )
+        if deployment and any(s.domain == "code" for s in sources):
+            system_prompt += ("\n승인된 빌드 " + deployment["software_build"]
+                              + " / 커밋 " + deployment.get("source_commit", "미등록"))
         if self._config.read_access:
             system_prompt += "\n각 줄에 인용을 붙이고 원문의 수치·단위·비교 조건을 유지하세요."
         if normalized_conversation:
@@ -411,7 +443,8 @@ class RagService:
         except Exception as exc:
             raise RagError("Local LLM answer generation failed") from exc
         issue = answer_issue(response.content, response.finish_reason, sources,
-                             strict=bool(self._config.read_access), question=normalized_question)
+                             strict=bool(self._config.read_access), question=normalized_question,
+                             build=deployment.get("software_build", ""), commit=deployment.get("source_commit", ""))
         if issue:
             return _hold(normalized_question, sources, issue)
         return _to_rag_answer(normalized_question, sources, response)
@@ -454,6 +487,8 @@ class RagService:
             else limit
         )
         provider_top_k = candidate_limit if use_extended_candidates else top_k
+        if not use_extended_candidates and self._source_type != "code" and preferences(normalized_query):
+            provider_top_k = limit * self._config.search.candidate_multiplier
         try:
             if self._source_type == "all":
                 sources = self._retrieve_all(
@@ -516,6 +551,7 @@ class RagService:
                 if sources and not relevant:
                     return (), "insufficient_evidence"
                 sources = relevant
+        sources = rank_sources(normalized_query, sources)
         selected = _select_sources(normalized_query, sources, limit, mixed=self._source_type == "all")
         if self._config.read_access and not _for_answer:
             issue = context_issue(selected, by_unit=by_unit)
@@ -829,7 +865,12 @@ def _source_from_lexical(match: LexicalSearchResult) -> RagSource:
             document_status=metadata.document_status,
             equipment=metadata.equipment,
             project=metadata.project,
-            document_id=metadata.document_id,
+            document_id=metadata.family_id or metadata.document_id,
+            domain=metadata.domain,
+            manufacturer=metadata.manufacturer,
+            model_number=metadata.model_number,
+            author=metadata.author,
+            created_date=metadata.created_date,
             unit=metadata.unit,
             is_latest=metadata.is_latest,
             section=metadata.section,
@@ -934,7 +975,7 @@ def _select_sources(
         coverage, extra, generic = [], [], []
         remaining = requested.copy()
         for source in ranked:
-            found = alarms(source.code)
+            found = alarms(source.code + ' ' + source.model_number)
             if remaining & found:
                 coverage.append(source)
                 remaining.difference_update(found)
@@ -944,14 +985,18 @@ def _select_sources(
                 generic.append(source)
         ranked = coverage + extra + generic
     selected = ranked[:limit]
-    if mixed and limit >= 2 and len(selected) == limit and len({s.source_type for s in selected}) == 1:
-        needed = requested.difference(*(alarms(s.code) for s in selected[:-1])) if requested else set()
+    # Explicit document comparisons must retain both domains even with top_k=2.
+    planned = preferences(query)[:limit]
+    covered = len(planned) >= 2 and all(any(s.domain == d for s in selected) for d in planned)
+    if (mixed and not covered and limit >= 2 and len(selected) == limit
+            and len({s.source_type for s in selected}) == 1):
+        needed = requested.difference(*(alarms(s.code + ' ' + s.model_number) for s in selected[:-1])) if requested else set()
         for candidate in ranked[limit:]:
             if candidate.source_type == selected[0].source_type:
                 continue
             if requested:
                 # Never lose the sole evidence for one of several requested alarms.
-                found = alarms(candidate.code)
+                found = alarms(candidate.code + ' ' + candidate.model_number)
                 supported = bool(requested & found) and needed <= found
             else:
                 supported = candidate.exact_score is not None or bool(candidate.lexical_score)
@@ -1116,6 +1161,9 @@ def _format_context_source(source: RagSource) -> str:
                 f"===== SOURCE {source.source_id} BEGIN =====",
                 f"Score: {source.score:.6f}",
                 f"File: {source.file_name}",
+                f"Domain: {source.domain or 'unclassified'}",
+                f"Manufacturer / model: {source.manufacturer} {source.model_number}",
+                f"Author / date: {source.author} {source.created_date}",
                 f"Type: {source.document_type or 'Unknown'}",
                 f"Revision: {source.revision or 'Unknown'}",
                 f"Status: {source.document_status or 'Unknown'}",

@@ -5,6 +5,8 @@ MCP 클라이언트는 별도 stdio 프로세스에 연결한다. 이 프로세�
 모델이나 색인을 열지 않는다. 이 기능을 위해 기존 색인을 다시 만들 필요는 없다.
 기존 `/v1/retrieve`, `/v1/answer`, 웹 UI와 설정은 그대로 사용할 수 있다.
 
+[Work · Equipment · Reference · Code 검색 기준](KNOWLEDGE_DOMAINS.md)에서 폴더 구성, 현행본 전환, 형번·배포 확인과 이력 조회 방법을 설명합니다.
+
 ## 시작하기
 
 1. 이 브랜치의 소스로 [기존 서버](LOCAL_API.md) 또는 [Windows 공통 실행기](WINDOWS_LAUNCHER.md)를 시작한다.

@@ -35,13 +35,13 @@ def conflicts(sources, equipment: str, *, versioned=False, previous=None) -> lis
     for source in sources:
         doc = build_normalized_document(source, [])
         machine = doc.equipment or equipment
-        if versioned:
+        if not versioned and re.fullmatch(r"upload-[a-f0-9]{64}", doc.document_id.casefold()):
+            issues.append({"reason": "managed_id", "paths": [source.relative_path]})
+        if versioned or source.metadata.get("domain"):
             family = (machine.casefold(), (doc.project or source.root_name).casefold(),
                       doc.document_id.casefold())
             families[family].append(doc)
         else:
-            if re.fullmatch(r"upload-[a-f0-9]{64}", doc.document_id.casefold()):
-                issues.append({"reason": "managed_id", "paths": [source.relative_path]})
             owners[legacy_key(machine, doc.document_id, 0)].add(source.relative_path)
     for paths in owners.values():
         if len(paths) > 1:

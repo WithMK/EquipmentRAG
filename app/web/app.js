@@ -158,6 +158,8 @@ function buildFilters(sourceType) {
   }
   if (sourceType === "document" || sourceType === "all") {
     const documentFilter = compact({
+      domain: byId("document-domain").value,
+      model_number: byId("model-number").value,
       unit: byId("unit").value,
       document_type: byId("document-type").value,
       revision: byId("revision").value,
@@ -177,6 +179,18 @@ function renderResult(data, requestMode) {
   notice.hidden = true;
   resultSummary.textContent = `${sources.length}개의 근거를 찾았습니다.`;
   if (data.scope) resultSummary.textContent += " · " + data.scope.equipment + " · " + data.scope.software_build;
+  const warnings = data.policy?.warnings || [];
+  if (warnings.length) {
+    const messages = {
+      DEPLOYMENT_UNCONFIRMED: "현장 배포 빌드와 소스 커밋의 대응 관계를 확인하세요.",
+      COMMIT_UNCONFIRMED: "요청한 커밋을 확인할 수 없습니다.",
+      INSTALLED_MODEL_UNCONFIRMED: "현행 설비 자료에서 장착 형번을 확인하세요.",
+      MATCHING_REFERENCE_MISSING: "장착 형번과 일치하는 부품 자료가 필요합니다.",
+    };
+    notice.hidden = false;
+    notice.querySelector("strong").textContent = "추가 확인 필요";
+    notice.querySelector("p").textContent = warnings.map(key => messages[key] || key).join(" ");
+  }
   if (requestMode === "answer") {
     state.lastAnswer = data.answer || "";
     answerText.textContent = state.lastAnswer;
@@ -211,6 +225,12 @@ function renderSources(sources) {
 
 function sourceMetadata(source) {
   const values = [];
+  if (source.domain) values.push(source.domain);
+  if (source.author) values.push(source.author);
+  if (source.created_date) values.push(source.created_date);
+  if (source.manufacturer) values.push(source.manufacturer);
+  if (source.model_number) values.push(source.model_number);
+  if (source.document_status) values.push(source.document_status);
   if (source.source_type) values.push(source.source_type === "document" ? "문서" : "코드");
   if (source.equipment) values.push(source.equipment);
   if (source.project || source.repository) values.push(source.project || source.repository);

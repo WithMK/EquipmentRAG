@@ -9,6 +9,7 @@ import time
 from uuid import uuid4
 
 from app.evidence import context_issue
+from app.knowledge import source_text
 from app.operations import ApiRequestError
 from app.rag_service import RagSource
 from app.retrieval.terms import alarms, exact_hit, exact_terms, query_terms, words
@@ -61,6 +62,7 @@ def evidence_item(source: RagSource, text: str, retrieval_id: str) -> dict:
     # Allowlist instead of forwarding provider internals or absolute document paths.
     item = {key: getattr(source, key) for key in (
         "source_id", "source_type", "record_id", "file_name", "equipment", "project",
+        "domain", "model_number", "manufacturer", "author", "created_date",
         "repository", "document_type", "document_id", "revision", "document_status", "unit", "section",
         "subsection", "page", "slide", "sheet", "cell_range", "start_line", "end_line",
         "class_name", "method_name",
@@ -70,6 +72,7 @@ def evidence_item(source: RagSource, text: str, retrieval_id: str) -> dict:
         item["code"] = text
     else:
         item["text"] = text
+        item["is_latest"] = source.is_latest
     item["evidence_id"] = f"{retrieval_id}.{source.source_id}"
     item["compressed"] = text != source.code
     return item
@@ -82,7 +85,7 @@ def _size(items):
     return len(data), (ascii_count + 2) // 3 + 2 * (len(data) - ascii_count)
 
 
-def select_context(query, sources, budget: Budget, *, issue=None):
+def select_context(query, sources, budget: Budget, *, issue=None, history=False):
     """Return public excerpts and exactly the corresponding original chunks."""
     requested = alarms(query)
     retrieval_id = uuid4().hex
@@ -90,7 +93,7 @@ def select_context(query, sources, budget: Budget, *, issue=None):
     selected, originals = [], {}
     seen = set()
     before = sum(len(s.code) for s in sources)
-    issue = issue or context_issue(sources, by_unit=True)
+    issue = issue or context_issue(sources, by_unit=True, history=history)
     reasons = {
         "revision_conflict": "REVISION_CONFLICT",
         "conflicting_values": "VALUE_CONFLICT",
@@ -101,15 +104,15 @@ def select_context(query, sources, budget: Budget, *, issue=None):
     # Retain rank within each tier. Cover distinct requested alarms before reserving
     # a place for a second source type. Never substitute E-0240 for E-024.
     missing = requested.copy()
-    remaining = [s for s in sources if s.code.strip() and (not requested or requested & alarms(s.code))]
+    remaining = [s for s in sources if s.code.strip() and
+                 (not requested or requested & alarms(s.code + " " + s.model_number))]
     related = []
     if ids and not requested:
         # When a query names a symbol keep references to it, including callers.
         # A similarly named method is not a substitute for the requested one.
         direct = []
         for source in remaining:
-            body = " ".join((source.file_name, source.class_name, source.method_name,
-                             source.section, source.unit, source.code))
+            body = source_text(source)
             if exact_hit(ids, body):
                 direct.append(source)
             elif terms & words(body):
@@ -117,9 +120,10 @@ def select_context(query, sources, budget: Budget, *, issue=None):
         remaining = direct + related if direct else []
     kinds = set()
     while status == "SUCCESS" and remaining and len(selected) < budget.max_sources:
-        index = next((i for i, s in enumerate(remaining) if missing and missing & alarms(s.code)), None)
+        index = next((i for i, s in enumerate(remaining)
+                      if missing and missing & alarms(s.code + " " + s.model_number)), None)
         if index is None:
-            index = next((i for i, s in enumerate(remaining) if s.source_type not in kinds), 0)
+            index = next((i for i, s in enumerate(remaining) if (s.domain or s.source_type) not in kinds), 0)
         source = remaining.pop(index)
         if not selected and source in related:
             break  # No exact hit fit in the budget.
@@ -139,9 +143,9 @@ def select_context(query, sources, budget: Budget, *, issue=None):
             raise ApiRequestError("Invalid source identifiers", status=503)
         selected.append(item)
         originals[source.source_id] = source
-        missing -= alarms(text)
+        missing -= alarms(text + " " + source.model_number)
         seen.add(key)
-        kinds.add(source.source_type)
+        kinds.add(source.domain or source.source_type)
 
     if status == "SUCCESS" and (not selected or missing):
         selected, originals = [], {}
@@ -170,6 +174,9 @@ class Snapshot:
     query: str
     sources: dict[str, RagSource]
     size: int
+    build: str = ""
+    commit: str = ""
+    history: bool = False
 
 
 class EvidenceCache:
@@ -184,7 +191,7 @@ class EvidenceCache:
         _, old = self.entries.popitem(last=False)
         self.size -= old.size
 
-    def save(self, key, owner, epoch, kind, filters, query, sources):
+    def save(self, key, owner, epoch, kind, filters, query, sources, *, build="", commit="", history=False):
         size = len(query.encode("utf-8")) + sum(len(s.code.encode("utf-8")) for s in sources.values())
         if size > self.max_bytes:
             raise ApiRequestError("Evidence exceeds cache limit", status=413)
@@ -192,7 +199,8 @@ class EvidenceCache:
         while self.entries and (len(self.entries) >= self.capacity or self.size + size > self.max_bytes
                                 or next(iter(self.entries.values())).expires <= now):
             self._evict()
-        self.entries[key] = Snapshot(now + self.ttl, owner, epoch, kind, filters, query, sources, size)
+        self.entries[key] = Snapshot(now + self.ttl, owner, epoch, kind, filters, query, sources, size,
+                                     build, commit, history)
         self.size += size
 
     def lookup(self, owner, epoch, key, source_id=None):

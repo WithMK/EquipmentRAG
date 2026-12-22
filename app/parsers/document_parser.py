@@ -52,7 +52,7 @@ def build_normalized_document(
         document_status=_string(metadata.get("document_status")) or "active",
         is_latest=_boolean(metadata.get("is_latest"), default=True),
         created_date=_date_string(metadata.get("created_date"))
-        or detected_created_date,
+        or ("" if metadata.get("domain") == "work" else detected_created_date),
         modified_date=_date_string(metadata.get("modified_date"))
         or source.modified_time,
         file_hash=source.file_hash,

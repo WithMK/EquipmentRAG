@@ -110,6 +110,7 @@ class ReadGrant:
     project: str | None = None
     repository: str | None = None
     allow_answer: bool = False
+    source_commit: str | None = None
 
 
 def _read_grants(data: Mapping[str, Any]) -> tuple[ReadGrant, ...]:
@@ -129,10 +130,12 @@ def _read_grants(data: Mapping[str, Any]) -> tuple[ReadGrant, ...]:
             generation=_required_string(row, "generation", "read_access"),
             project=_optional_string(row, "project", "read_access"),
             repository=_optional_string(row, "repository", "read_access"),
+            source_commit=_optional_string(row, "source_commit", "read_access"),
             allow_answer=_boolean(row, "allow_answer", "read_access") if "allow_answer" in row else False,
         )
         if (not re.fullmatch(r"[A-Z_][A-Z_0-9]*", entry.token_env)
                 or not re.fullmatch(r"[a-f0-9]{32}", entry.generation)
+                or (entry.source_commit and (not entry.repository or not re.fullmatch(r"[0-9a-fA-F]{40}", entry.source_commit)))
                 or not (entry.project or entry.repository)):
             raise ConfigError("Invalid token name, scope or generation in read_access")
         grants.append(entry)

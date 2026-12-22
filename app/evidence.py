@@ -2,9 +2,14 @@
 
 import re
 
+from app.knowledge import policy_warnings
 from app.retrieval.terms import ALARM, alarms, query_terms, words
 
 HOLDS = {
+    "deployment_unconfirmed": "배포 빌드와 코드의 대응 관계를 확인할 수 없습니다. 색인한 소스를 참고하세요.",
+    "commit_unconfirmed": "요청한 커밋과 배포 빌드의 대응 관계를 확인할 수 없습니다.",
+    "installed_model_unconfirmed": "현행 설비 자료에서 장착 형번을 하나로 확인할 수 없습니다.",
+    "matching_reference_missing": "장착 형번과 일치하는 부품 자료가 필요합니다.",
     "insufficient_evidence": "질문과 일치하는 근거가 부족해 답변을 보류했습니다.",
     "conflicting_values": "근거에 같은 항목의 기준값이 다르게 기록되어 답변을 보류했습니다.",
     "revision_conflict": "현행 개정이나 적용 범위를 하나로 확인할 수 없습니다.",
@@ -31,8 +36,8 @@ def alarm_hits(question, sources):
     requested = alarms(question)
     if not requested:
         return sources
-    relevant = tuple(s for s in sources if requested & alarms(s.code))
-    if requested - set().union(*(alarms(s.code) for s in relevant)):
+    relevant = tuple(s for s in sources if requested & alarms(s.code + " " + s.model_number))
+    if requested - set().union(*(alarms(s.code + " " + s.model_number) for s in relevant)):
         return ()
     return relevant
 
@@ -43,7 +48,7 @@ def supporting_hits(question, sources):
         return alarm_hits(question, sources)
     terms = query_terms(question)
     return tuple(s for s in sources if terms & words(" ".join(
-        (s.code, s.file_name, s.class_name, s.method_name, s.section, s.unit)
+        (s.code, s.file_name, s.class_name, s.method_name, s.section, s.unit, s.model_number, s.manufacturer, s.author)
     )))
 
 
@@ -71,7 +76,7 @@ _PARAMETER = re.compile(
 )
 
 
-def context_issue(sources, *, by_unit=False):
+def context_issue(sources, *, by_unit=False, history=False):
     editions = {}
     parameters = {}
     if len({s.equipment for s in sources if s.equipment}) > 1:
@@ -90,7 +95,7 @@ def context_issue(sources, *, by_unit=False):
                 return "conflicting_values"
         if source.source_type != "document":
             continue
-        if source.is_latest is not True or source.document_status != "active":
+        if not history and (source.is_latest is not True or source.document_status != "active"):
             return "revision_conflict"
         key = (source.equipment, source.document_id)
         value = (source.project, source.revision, source.relative_path)
@@ -99,12 +104,12 @@ def context_issue(sources, *, by_unit=False):
     return None
 
 
-def answer_issue(content, finish, sources, *, strict=False, question=""):
+def answer_issue(content, finish, sources, *, strict=False, question="", build="", commit=""):
     if finish == "length":
         return "length"
     if finish not in ("stop", "eos") or not content.strip():
         return "incomplete"
-    by_id = {s.source_id: s.code for s in sources}
+    by_id = {s.source_id: s.code + " " + s.model_number for s in sources}
     if (len(by_id) != len(sources) or _SUSPECT.search(_CITATION.sub("", content))
             or re.search(r"\[\s*[SCD][^]\n]*[0-9]", _CITATION.sub("", content))):
         return "invalid_citation"
@@ -113,6 +118,11 @@ def answer_issue(content, finish, sources, *, strict=False, question=""):
         return "missing_citation"
     if any(key not in by_id for key in ids):
         return "invalid_citation"
+    cited = [s for s in sources if s.source_id in ids]
+    for text in (question, content):
+        warnings = policy_warnings(text, cited, build, commit)
+        if warnings:
+            return warnings[0].lower()
     if alarms(question) - set().union(*(alarms(by_id[key]) for key in ids)):
         return "unsupported_claim"
     if not _CITATION.sub("", content).strip():

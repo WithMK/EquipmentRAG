@@ -1,5 +1,7 @@
 # EquipmentRAG
 
+[Work · Equipment · Reference · Code 검색 기준](docs/KNOWLEDGE_DOMAINS.md)에서 폴더 구성, 현행본 전환, 형번·배포 확인과 이력 조회 방법을 설명합니다.
+
 [Agent 근거 검색과 MCP 연동](docs/AGENT_MCP.md)에서 문서·코드 선별, 원문 재조회, Windows 실행 예제를 확인할 수 있습니다.
 
 [Windows 공통 실행기](docs/WINDOWS_LAUNCHER.md)로 PC별 설정과 문서·DB를 소스 밖에 두고 같은 BAT 파일로 로컬 UI와 자동 색인을 실행할 수 있습니다.

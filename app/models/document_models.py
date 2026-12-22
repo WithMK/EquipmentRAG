@@ -161,6 +161,11 @@ class DocumentChunkMetadata:
     content_hash: str = ""
     indexed_at: str = ""
     source_type: str = "document"
+    domain: str = ""
+    family_id: str = ""
+    model_number: str = ""
+    manufacturer: str = ""
+    author: str = ""
 
     def __post_init__(self) -> None:
         string_fields = tuple(
@@ -188,7 +193,12 @@ class DocumentChunkMetadata:
                 )
 
     def to_chroma(self) -> dict[str, str | int | bool]:
-        return asdict(self)
+        values = asdict(self)
+        # Preserve the serialized FTS record of unchanged pre-domain indexes.
+        for key in ("domain", "family_id", "model_number", "manufacturer", "author"):
+            if not values[key]:
+                del values[key]
+        return values
 
     @classmethod
     def from_chroma(

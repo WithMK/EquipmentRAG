@@ -79,7 +79,7 @@ def _expected(config, kind, compare_sources, issue):
             if source:
                 if not doc:
                     computed = indexer._chunk_id(config.equipment.name, path, ordinal)
-                elif config.generation_root:
+                elif config.generation_root or source.metadata.get("domain"):
                     computed = publication_key(edition, ordinal)
                 else:
                     computed = legacy_key(edition.equipment, edition.document_id, ordinal)

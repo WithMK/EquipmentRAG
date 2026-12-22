@@ -291,7 +291,7 @@ class SQLiteFtsStore:
             for key in (
                 "file_name", "relative_path", "class_name", "method_name",
                 "title", "section", "subsection", "sheet", "cell_range",
-                "document_type", "revision",
+                "document_type", "revision", "model_number", "manufacturer", "author",
             )
             if metadata.get(key)
         )
@@ -352,13 +352,19 @@ def _filter_sql(filters: Mapping[str, Any]) -> tuple[list[str], list[Any]]:
     clauses: list[str] = []
     parameters: list[Any] = []
     for key, value in filters.items():
-        if key not in _FILTER_COLUMNS:
+        if key not in _FILTER_COLUMNS and key not in {"domain", "model_number", "manufacturer"}:
             raise LexicalStoreError(f"Unsupported lexical filter: {key}")
         if isinstance(value, bool):
             value = int(value)
         elif not isinstance(value, (str, int, float)):
             raise LexicalStoreError(f"Invalid lexical filter value: {key}")
-        clauses.append(f"{key} = ?")
+        if key == "document_id":
+            clauses.append("(document_id = ? OR json_extract(metadata_json, '$.family_id') = ?)")
+            parameters.append(value)
+        elif key not in _FILTER_COLUMNS:
+            clauses.append(f"json_extract(metadata_json, '$.{key}') = ?")
+        else:
+            clauses.append(f"{key} = ?")
         parameters.append(value)
     return clauses, parameters
 

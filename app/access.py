@@ -82,4 +82,7 @@ def in_scope(source, filters, kind: str) -> bool:
         and (not scope.revision or scope.revision == source.revision)
         and (not scope.document_id or scope.document_id == source.document_id)
         and (not scope.unit or scope.unit == source.unit)
+        and (not scope.domain or scope.domain == source.domain)
+        and (not scope.model_number or scope.model_number == source.model_number)
+        and (not scope.manufacturer or scope.manufacturer == source.manufacturer)
     )
