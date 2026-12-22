@@ -59,7 +59,7 @@ _PARAMETER = re.compile(
 )
 
 
-def context_issue(sources):
+def context_issue(sources, *, by_unit=False):
     editions = {}
     parameters = {}
     if len({s.equipment for s in sources if s.equipment}) > 1:
@@ -68,7 +68,13 @@ def context_issue(sources):
         for match in _PARAMETER.finditer(source.code):
             field = match["key"].casefold()
             value = "".join(match["value"].split())
-            if parameters.setdefault(field, value) != value:
+            # An unspecified unit can overlap every unit. Never use an empty
+            # tag to disambiguate otherwise conflicting limits.
+            unit = source.unit.strip().casefold() if by_unit else ""
+            limits = parameters.setdefault(field, {})
+            if limits.setdefault(unit, value) != value:
+                return "conflicting_values"
+            if "" in limits and (limits[""] != value or (not unit and len(set(limits.values())) > 1)):
                 return "conflicting_values"
         if source.source_type != "document":
             continue

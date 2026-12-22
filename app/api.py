@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 from app import __version__
 from app.access import AccessDenied, Readers, constrain, in_scope
+from app.agent_context import Budget, EvidenceCache, evidence_item, select_context
 from app.config import AppConfig, ConfigError, load_config
 from app.evidence import supporting_hits
 from app.retrieval.terms import expand_aliases
@@ -98,6 +99,7 @@ class ApiApplication:
         self._services: dict[str, RetrievalService] = {}
         self._service_lock = threading.Lock()
         self._request_lock = PublicationLock()
+        self._evidence = EvidenceCache()
         self._work = WorkPool()
         self.ingestion = None
         self.ingestion_key = ingestion_key
@@ -178,7 +180,8 @@ class ApiApplication:
                 "read_auth": bool(self._config.read_access),
                 **({} if self._config.read_access else {"equipment": self._config.equipment.name}),
             }
-        if route not in {"/v1/retrieve", "/v1/answer", "/v1/scope", "/v1/cancel", "/v1/ready"}:
+        if route not in {"/v1/retrieve", "/v1/answer", "/v1/scope", "/v1/cancel", "/v1/ready",
+                         "/v1/context", "/v1/evidence"}:
             raise ApiRequestError("endpoint not found", status=HTTPStatus.NOT_FOUND)
         if method != "POST":
             raise ApiRequestError(
@@ -208,6 +211,18 @@ class ApiApplication:
             _reject_unknown_keys(payload, set())
             return HTTPStatus.OK, {"scope": scope}
         owner = grant.token_env if grant else None
+        if route == "/v1/evidence":
+            _reject_unknown_keys(payload, {"evidence_id"})
+            evidence_id = _required_string(payload.get("evidence_id"), "evidence_id")
+            with self._work.admit(owner, request_id, False) as ticket, ticket.acquire(self._request_lock.lock):
+                key, entry, source = self._evidence.lookup(owner, self._request_lock.epoch, evidence_id)
+                self._check_index_consistency(entry.kind, entry.filters)
+                if self._config.generation_id:
+                    self._probe_storage()
+                if grant and not in_scope(source, entry.filters, entry.kind):
+                    raise ApiRequestError("Outside approved read scope", status=403)
+                return 200, {"status": "SUCCESS", "retrieval_id": key, "scope": scope,
+                             "source": evidence_item(source, source.code, key)}
         if route == "/v1/cancel":
             _reject_unknown_keys(payload, {"request_id"})
             self._work.cancel(owner, payload.get("request_id"))
@@ -232,6 +247,9 @@ class ApiApplication:
 
         answering = route == "/v1/answer"
         with self._work.admit(owner, request_id, answering) as ticket:
+            if route == "/v1/context":
+                with ticket.acquire(self._request_lock.lock):
+                    return 200, self._agent_context(payload, source_type, filters, top_k, owner, scope, ticket)
             try:
                 data, sources = self._execute(
                     payload, source_type, filters, top_k, include_content, answering, ticket, probe
@@ -255,6 +273,33 @@ class ApiApplication:
                 for item in data["sources"]:
                     item.pop("file_path", None)
             return HTTPStatus.OK, data
+
+    def _agent_context(self, payload, kind, filters, top_k, owner, scope, ticket):
+        keys = {"max_sources", "max_tokens", "max_chars", "compression"}
+        _reject_unknown_keys(payload, keys | {"query", "source_type", "filters", "top_k"})
+        budget = Budget(**{k: payload[k] for k in keys if k in payload})
+        query = _required_string(payload.get("query"), "query")
+        if len(query) > 4096:
+            raise ApiRequestError("Agent query exceeds 4096 characters")
+        self._check_index_consistency(kind, filters)
+        if self._config.generation_id:
+            self._probe_storage()
+        service = self._service(kind)
+        issue = None
+        if isinstance(service, RagService):
+            sources, issue = service.retrieve_with_status(query, top_k=top_k, filters=filters)
+        else:
+            sources = service.retrieve(query, top_k=top_k, filters=filters)
+        ticket.check()
+        if scope and any(not in_scope(s, filters, kind) for s in sources):
+            raise ApiRequestError("Outside approved read scope", status=403)
+        result, originals = select_context(
+            expand_aliases(query, self._config.search.term_aliases), sources, budget, issue=issue
+        )
+        result["scope"] = scope
+        if originals:
+            self._evidence.save(result["retrieval_id"], owner, self._request_lock.epoch, kind, filters, originals)
+        return result
 
     @staticmethod
     def _readiness(reason, answering):

@@ -1,5 +1,7 @@
 # Python environments and caches
 .venv/
+.venv-mcp/
+/wheelhouse-mcp/
 venv/
 __pycache__/
 *.py[cod]

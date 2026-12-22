@@ -31,6 +31,14 @@ class ReaderTests(unittest.TestCase):
             file.with_suffix(".md.metadata.yaml").write_text(
                 f"project: {project}\nequipment: {equipment}\nrevision: x1\ndocument_id: {project}\n",
                 encoding="utf-8")
+        sample = root / "docs" / "Pressure-r3.md"
+        sample.write_text(
+            "# 감지 절차\n\nE-731 압력 신호 확인\n\n"
+            "조명 배치도와 기구 도면은 별도 부록에 수록되어 있다.\n\n"
+            "주의 자동 운전 중 변경 금지\n\n지연은 250ms 이하", encoding="utf-8")
+        sample.with_suffix(".md.metadata.yaml").write_text(
+            "project: lab\nequipment: lab\nrevision: r3\ndocument_id: pressure\nunit: Pressure\n",
+            encoding="utf-8")
         path = root / "config/hybrid.yaml"
         with path.open("a", encoding="utf-8") as stream:
             stream.write("\ngeneration_root: ./generations\n")
@@ -119,6 +127,72 @@ read_access:
         self.denied("/v1/cancel", {"request_id": "a"*32}, "", 401)
         with self.app._work.admit("LAB_DOC", "a"*32, False):
             self.denied("/v1/cancel", {"request_id": "a"*32}, self.mixed, 404)
+
+    def test_agent_context_scope_generation_and_replay(self):
+        self.denied("/v1/context", {"query": "E-024"}, "", 401)
+        self.denied("/v1/context", {"query": "E-024"}, self.doc)
+        req = dict(query="E-024는?", source_type="document")
+        self.denied("/v1/context", dict(req, filters={"document": {"project": "other"}}), self.doc)
+        data = self.app.dispatch("POST", "/v1/context", req, self.doc)[1]
+        self.assertEqual(data["status"], "SUCCESS")
+        self.assertEqual(data["scope"]["generation"], self.config.generation_id)
+        self.assertNotIn("E-0240", str(data))
+        self.assertNotIn("hidden", str(data))
+        self.assertNotIn("file_path", str(data))
+        ref = dict(evidence_id=data["sources"][0]["evidence_id"])
+        self.denied("/v1/evidence", ref, "", 401)
+        self.denied("/v1/evidence", ref, self.mixed, 404)
+        self.denied("/v1/evidence", dict(ref, filters={}), self.doc, 400)
+        detail = self.app.dispatch("POST", "/v1/evidence", ref, self.doc)[1]
+        self.assertEqual(detail["source"]["record_id"], data["sources"][0]["record_id"])
+        self.assertIn("500ms", detail["source"]["text"])
+        self.assertNotIn("file_path", str(detail))
+        with patch.object(Path, "read_text", return_value='{"current":"changed"}'):
+            self.denied("/v1/evidence", ref, self.doc, 503)
+            self.denied("/v1/context", req, self.doc, 503)
+        self.llm.chat.assert_not_called()
+
+    def test_agent_indexed_excerpt_and_original(self):
+        req = dict(query="E-731", source_type="document")
+        data = self.app.dispatch("POST", "/v1/context", req, self.doc)[1]
+        full = self.app.dispatch("POST", "/v1/context", dict(req, compression=False), self.doc)[1]
+        excerpt, = data["sources"]
+        ref = dict(evidence_id=excerpt["evidence_id"])
+        detail = self.app.dispatch("POST", "/v1/evidence", ref, self.doc)[1]
+        self.assertEqual(detail["source"]["evidence_id"], excerpt["evidence_id"])
+        self.assertNotEqual(detail["source"]["evidence_id"], full["sources"][0]["evidence_id"])
+        self.assertEqual(detail["source"]["text"], full["sources"][0]["text"])
+        self.assertFalse(detail["source"]["compressed"])
+        self.assertTrue(excerpt["compressed"])
+        self.assertIn("조명 배치도", detail["source"]["text"])
+        self.assertNotIn("조명 배치도", excerpt["text"])
+        for term in ("E-731", "주의", "250ms 이하"):
+            self.assertIn(term, excerpt["text"])
+        self.assertLess(data["stats"]["estimated_tokens"], full["stats"]["estimated_tokens"])
+        self.llm.chat.assert_not_called()
+
+    def test_agent_context_held_results_are_not_replayable(self):
+        for query, limit in (("E-024와 E-104", 1), ("E-992", 8)):
+            req = dict(query=query, source_type="all", max_sources=limit)
+            data = self.app.dispatch("POST", "/v1/context", req, self.mixed)[1]
+            self.assertIn(data["status"], {"NO_EVIDENCE", "INSUFFICIENT_EVIDENCE"})
+            self.assertEqual(data["sources"], [])
+            self.assertIsNone(data["retrieval_id"])
+
+    def test_scoped_mcp_real_chroma_and_fts(self):
+        import asyncio
+        from test_mcp_server import HAS_MCP, exercise_client
+        if not HAS_MCP:
+            self.skipTest("Optional requirements-mcp.txt")
+        _, scope, data, detail, _ = asyncio.run(
+            exercise_client(self.app, key=self.mixed[7:], query="E-024 정렬 기준"))
+        self.assertEqual(scope["scope"], data["scope"])
+        self.assertEqual(data["status"], "SUCCESS")
+        self.assertEqual({s["source_type"] for s in data["sources"]}, {"code", "document"})
+        self.assertEqual(data["sources"][0]["record_id"], detail["source"]["record_id"])
+        self.assertNotIn("hidden", str(data))
+        self.assertNotIn("E-0240", str(data))
+        self.llm.chat.assert_not_called()
 
     def test_override_and_history(self):
         for key, value in (("equipment", "other"), ("project", "other"), ("is_latest", None),
