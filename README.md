@@ -1,5 +1,7 @@
 # EquipmentRAG
 
+[Phase 7.6 관리 화면](docs/LOCAL_UI.md)을 열려면 [Windows 실행 환경](docs/WINDOWS_LAUNCHER.md)을 준비한 뒤 `deploy\Start.bat`을 더블클릭하세요. 문서 등록부터 검색 품질 비교까지 브라우저에서 진행할 수 있습니다.
+
 [Phase 7.3 설비 식별자](docs/KNOWLEDGE_DOMAINS.md) · [7.4 검색 실패 진단](docs/PHASE7_QUALITY.md) · [7.5 자동 등록과 재색인](docs/WINDOWS_LAUNCHER.md)
 
 첫 등록 전에는 `deploy\Index.bat --preview`로 변경 목록을 확인합니다. 모의 설비 문항은 `python -m examples.phase7.demo --identifiers`로 시험합니다.

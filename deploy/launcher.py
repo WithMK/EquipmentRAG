@@ -168,7 +168,7 @@ class Change:
     digest: str = ""
 
 
-def plan_changes(rows, force=False, reindex=False):
+def plan_changes(rows, force=False, reindex=False, *, resume=None):
     """Compare content and effective metadata. Retain no file bytes in the plan."""
     from app.knowledge import document_metadata, managed_metadata
     stamp = folder_stamp()
@@ -178,6 +178,10 @@ def plan_changes(rows, force=False, reindex=False):
     plan, errors = [], []
     for key, (path, rel, metadata) in sorted(found.items(), key=lambda pair: pair[1][2].get("is_latest", True)):
         old = items.get(key)
+        if old and old.get("manual_excluded") and old["id"] != resume:
+            op = "retry" if force and old["status"] == "failed" else "paused"
+            plan.append(Change(op, rel, old))
+            continue
         try:
             content, digest = read_file(path)
             if metadata:
@@ -221,7 +225,7 @@ def plan_changes(rows, force=False, reindex=False):
 
 def describe(plan):
     return dict(planned=dict(Counter(c.action for c in plan)),
-                changes=[{"action": c.action, "file": c.name} for c in plan if c.action != "unchanged"])
+                changes=[{"action": c.action, "file": c.name} for c in plan if c.action not in {"unchanged", "paused"}])
 
 
 def inspect_folder(preview, reindex=False):
@@ -238,7 +242,7 @@ def inspect_folder(preview, reindex=False):
                 errors=list(dict.fromkeys(errors + last.get("errors", []))))
 
 
-def scan(application, force=False, reindex=False):
+def scan(application, force=False, reindex=False, *, target=None, progress=None):
 
     def api(path, data=None):
         return application.dispatch("GET" if data is None else "POST", ROUTE + path,
@@ -258,16 +262,26 @@ def scan(application, force=False, reindex=False):
             time.sleep(0.5)
 
     report = wait_idle()
-    stamp, plan, errors = plan_changes(api("/documents")["documents"], force, reindex)
+    stamp, plan, errors = plan_changes(api("/documents")["documents"], force, reindex,
+                                       resume=target[0] if target else None)
+    if target:
+        # Restore only from the current file. An older copy in the journal may be stale.
+        plan = [c for c in plan if c.old and (c.old["id"], c.old["version"]) == target
+                and c.action not in {"exclude", "busy", "paused"}]
+        if not plan:
+            raise ValueError("원본 파일을 원래 위치에 넣고 목록을 새로고침하세요.")
     report.update(describe(plan), submitted=0, errors=errors)
     if errors:
         return report
     submitted = 0
+    total = sum(c.action not in {"unchanged", "failed", "busy", "paused"} for c in plan)
+    if progress:
+        progress(0, total)
     # Publish changed editions before removing missing paths. A failed upload
     # must not turn an incomplete copy or rename into an automatic exclusion.
     for change in plan:
         op, old = change.action, change.old
-        if op in {"unchanged", "failed", "busy", "exclude"}:
+        if op in {"unchanged", "failed", "busy", "paused", "exclude"}:
             continue
         try:
             if op in {"restore", "retry", "reindex"}:
@@ -284,6 +298,8 @@ def scan(application, force=False, reindex=False):
                     wait_idle()
                     action(uploaded, "restore")
             submitted += 1
+            if progress:
+                progress(submitted, total)
         except Exception as exc:
             errors.append(f"{change.name} - {exc}")
     report = wait_idle()
@@ -298,6 +314,8 @@ def scan(application, force=False, reindex=False):
             for change in removals:
                 action(change.old, "exclude")
                 submitted += 1
+                if progress:
+                    progress(submitted, total)
             report = wait_idle()
     rows = api("/documents")["documents"]
     for d in rows:
@@ -322,7 +340,9 @@ def run_server():
     application = ApiApplication(cfg, service_factory=service, ingestion_root=ROOT / "db/ingestion",
                                  ingestion_key=secrets.token_urlsafe(32),
                                  ingestion_indexer=IncrementalDocumentIndexer(cfg, embedding=embedding))
-    with EquipmentRagHttpServer(("127.0.0.1", PORT), application) as server:
+    from deploy.management import Management
+    console = Management(sys.modules[__name__], application)
+    with EquipmentRagHttpServer(("127.0.0.1", PORT), application, console=console) as server:
         application.ingestion.start()
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
@@ -330,13 +350,17 @@ def run_server():
             previous = None
             next_check = 0
             while not (STATE / "stop.request").exists():
+                if console.process():
+                    continue
                 requests = list(STATE.glob("index-*.request"))
                 if requests or time.monotonic() >= next_check:
                     try:
                         stamp = folder_stamp()
                         if requests or stamp != previous:
                             reindex = any(req.name.startswith("index-all-") for req in requests)
-                            report = scan(application, bool(requests), reindex)
+                            report = console.sync(bool(requests), reindex)
+                            if report is None:
+                                continue  # Leave Index.bat requests in place for the next tick.
                             previous = stamp if not report["errors"] else None
                         else:
                             continue
@@ -463,7 +487,8 @@ def main(command):
     print(URL + "/ui/")
     if command == "start":
         if "--no-browser" not in sys.argv:
-            webbrowser.open(URL + "/ui/")
+            from deploy.management import launch_url
+            webbrowser.open(launch_url(URL, STATE))
         return
     print("문서 등록 및 자동 색인 확인 중...", flush=True)
     prefix = "index-all-" if "--reindex" in flags else "index-"

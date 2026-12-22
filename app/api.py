@@ -46,6 +46,7 @@ _STATIC_ROUTES = {
     "/ui": ("index.html", "text/html; charset=utf-8"),
     "/ui/": ("index.html", "text/html; charset=utf-8"),
     "/assets/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/assets/manage.js": ("manage.js", "text/javascript; charset=utf-8"),
     "/assets/app.js": ("app.js", "text/javascript; charset=utf-8"),
 }
 _CONTENT_SECURITY_POLICY = (
@@ -107,6 +108,7 @@ class ApiApplication:
         self._request_lock = PublicationLock()
         self._evidence = EvidenceCache()
         self._work = WorkPool()
+        self.last_usage = None
         self.ingestion = None
         self.ingestion_key = ingestion_key
         if ingestion_root is not None:
@@ -484,7 +486,9 @@ class ApiApplication:
                     self._check_index_consistency(source_type, filters)
                     if publication.epoch != epoch:
                         raise ApiRequestError("Index changed during generation. Retry.", status=503)
-        return answer.to_dict(include_source_code=include_content), answer.sources
+        result = answer.to_dict(include_source_code=include_content)
+        self.last_usage = result.get("usage")
+        return result, answer.sources
 
     def _service(self, source_type: str) -> RetrievalService:
         with self._service_lock:
@@ -520,7 +524,11 @@ class EquipmentRagHttpServer(ThreadingHTTPServer):
         finally:
             self._connections.release()
 
-    def __init__(self, address: tuple[str, int], application: ApiApplication) -> None:
+    def __init__(self, address: tuple[str, int], application: ApiApplication, *, console=None) -> None:
+        if console is not None and (address[0] != "127.0.0.1" or application._config.read_access
+                                    or not application.ingestion or application._config.generation_root):
+            raise ValueError("Management requires a dedicated local launcher")
+        self.console = console
         self._connections = threading.BoundedSemaphore(32)
         self.application = application
         super().__init__(address, EquipmentRagRequestHandler)
@@ -546,6 +554,18 @@ class EquipmentRagRequestHandler(BaseHTTPRequestHandler):
 
     def _handle(self) -> None:
         try:
+            if self.path.startswith("/v1/manage/") and self.server.console is not None:
+                host = "127.0.0.1:" + str(self.server.server_port)
+                if (self.command != "POST" or self.client_address[0] != "127.0.0.1"
+                        or self.headers.get_all("Host") != [host]
+                        or self.headers.get_all("Origin") != ["http://" + host]):
+                    raise ApiRequestError("로컬 관리 화면에서 실행하세요.", status=403)
+                action = self.path[len("/v1/manage/"):]
+                console = self.server.console
+                console.authorize(action, self.headers.get("Authorization", ""))
+                result = console.request(action, self._read_payload())
+                self._write_json(200, result)
+                return
             self.server.application.authorize_ingestion(self.path, self.headers.get('Authorization', ''))
             if self.command == "GET":
                 asset = load_static_asset(self.path)
@@ -596,7 +616,8 @@ class EquipmentRagRequestHandler(BaseHTTPRequestHandler):
             raise ApiRequestError("Content-Length is invalid") from exc
         if length <= 0:
             raise ApiRequestError("request body is empty")
-        limit = MAX_BODY_BYTES if urlsplit(self.path).path.startswith('/v1/ingestion/') else _MAX_REQUEST_BYTES
+        upload = self.server.console is not None and self.path == "/v1/manage/upload"
+        limit = MAX_BODY_BYTES if upload or urlsplit(self.path).path.startswith('/v1/ingestion/') else _MAX_REQUEST_BYTES
         if length > limit:
             raise ApiRequestError(
                 "request body is too large",

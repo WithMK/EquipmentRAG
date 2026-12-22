@@ -198,11 +198,13 @@ class IngestionStore:
                         sha256=digest, size=len(content), status='queued', error='', version=(old['version'] + 1 if old else 1),
                         chunks=0, indexed_sha256=old['indexed_sha256'] if old else '', updated_at=_now(),
                         chunk_ids=old['chunk_ids'] if old else [], pending_ids=old['pending_ids'] if old else [])
+            if old and old.get("manual_excluded") and desired == "excluded":
+                data["manual_excluded"] = True
             db.execute('INSERT OR REPLACE INTO documents VALUES(?,?,?,?)', (identity, namespace, json.dumps(data), content))
             self.event(db, data, 'upload')
         return self.public(data)
 
-    def action(self, namespace, identity, version, action):
+    def action(self, namespace, identity, version, action, *, manual=False):
         self.namespace(namespace)
         if action not in {'exclude', 'restore', 'delete', 'reindex'}:
             raise IngestionError('Unknown document action')
@@ -223,6 +225,10 @@ class IngestionStore:
             desired = {'exclude':'excluded', 'delete':'deleted'}.get(action, 'active')
             data.update(desired_state=desired, operation=action if action in {'exclude', 'delete'} else 'index',
                         status='queued', error='', version=data['version'] + 1, updated_at=_now())
+            if action == "exclude" and manual:
+                data["manual_excluded"] = True
+            elif action == "restore":
+                data.pop("manual_excluded", None)
             if desired != 'active':
                 # Block the affected API search scope immediately, until removal completes.
                 data['pending_ids'] = sorted(set(data['pending_ids']) | set(data['chunk_ids']))

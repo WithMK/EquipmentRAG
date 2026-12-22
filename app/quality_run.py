@@ -169,7 +169,7 @@ def _answer(app, auth, client, case, data, answer_tokens):
                 usage=asdict(response.usage) if response.usage else None)
 
 
-def _run_profile(config, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding):
+def _run_profile(config, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding, progress=None):
     rows = []
     with ExitStack() as stack:
         app = _application(config, mode, stack, embedding)
@@ -191,6 +191,8 @@ def _run_profile(config, mode, cases, auth, budget, top_k, answer_tokens, warmup
                     row["reasons"].append("answer_failed")
             row["diagnostics"] = diagnose(row)
             rows.append(row)
+            if progress:
+                progress(mode, len(rows), len(cases))
     settings = search_settings(config)
     if mode == "lexical":
         settings.update(mode="lexical", exact_match_enabled=False)
@@ -221,7 +223,7 @@ def _previous(path, report, modes, cases, top_k):
 
 
 def run(config, path, *, modes=("configured",), budget=Budget(), top_k=5, reader_env=None,
-        answers=False, warmup=False, baseline=None, answer_tokens=None):
+        answers=False, warmup=False, baseline=None, answer_tokens=None, progress=None):
     if answer_tokens is not None and (not answers or type(answer_tokens) is not int or answer_tokens < 1):
         raise EvaluationError("Positive --answer-tokens requires --answers")
     if answers:
@@ -250,7 +252,7 @@ def run(config, path, *, modes=("configured",), budget=Budget(), top_k=5, reader
     embedding = LocalEmbeddingService.shared(config.embedding)
     reranker = LocalCrossEncoderReranker.shared(config)
     for mode, cfg in profiles.items():
-        profile = _run_profile(cfg, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding)
+        profile = _run_profile(cfg, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding, progress)
         if (embedding.is_loaded and mode != "lexical"
                 and (config.embedding.vram_limit_mib or cfg.search.reranker_model_path)):
             profile["embedding"] = embedding.resource_status()
