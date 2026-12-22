@@ -1,5 +1,6 @@
 """Synthetic trimming questions over real Chroma, FTS, REST and MCP, offline."""
 import asyncio
+import json
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -12,6 +13,8 @@ from app import generations
 from app.api import ApiApplication, ApiRequestError
 from app.config import load_config
 from app.embedding.embedding_service import LocalEmbeddingService
+from app.evaluation import EvaluationError
+from app.quality_run import run as evaluate_quality
 from app.rag_service import RagService
 from test_document_indexer import FakeEmbedding
 from test_mcp_server import exercise_client, HAS_MCP
@@ -86,6 +89,48 @@ read_access:
         data = self.app.dispatch("POST", "/v1/context", dict(query=query, **extra), self.auth)[1]
         self.assertEqual(data["status"], "SUCCESS", data)
         return data
+
+    def test_protected_evaluation_compares_modes_on_one_generation(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "questions.jsonl"
+        cases = [
+            dict(id="q1", query="PreAlign 이송", source_type="document",
+                 filters={"document": {"domain": "equipment", "document_id": "seq"}},
+                 expected=[dict(domain="equipment", revision="v2.9", contains="Table로 1개씩")]),
+            dict(id="q2", query="실제 SW CheckVacuum", source_type="code",
+                 expected=[dict(domain="code", method_name="CheckVacuum")]),
+            dict(id="q3", query="PreAlign 협의 내용이 구현에 반영됐나?",
+                 expected=[dict(domain="work"), dict(domain="equipment"), dict(domain="code")]),
+        ]
+        path.write_text("\n".join(map(json.dumps, cases)), encoding="utf8")
+        cfg = replace(self.secure, search=replace(self.secure.search, reranker_model_path=path.parent))
+        modes = ("lexical", "semantic", "hybrid", "reranked")
+        with patch("app.quality_run.LocalCrossEncoderReranker.score",
+                   side_effect=lambda q, texts: [1.] * len(texts)) as rerank:
+            report = evaluate_quality(cfg, path, modes=modes, reader_env="DOMAIN_USER")
+        self.assertTrue(rerank.called)
+        self.assertNotIn(self.auth[7:], json.dumps(report))
+        self.assertEqual(report["generation"], cfg.generation_id)
+        for mode in modes:
+            profile = report["profiles"][mode]
+            self.assertEqual(profile["search"]["reranker_enabled"], mode == "reranked")
+            self.assertFalse(profile["metrics"]["failed_ids"], (mode, profile["cases"]))
+
+    def test_quality_does_not_bypass_reader_or_implicitly_generate(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "questions.jsonl"
+        case = dict(id="q1", query="PreAlign", source_type="document", expected=[dict(domain="equipment")])
+        path.write_text(json.dumps(case), encoding="utf8")
+        with self.assertRaises(EvaluationError):
+            evaluate_quality(self.secure, path)
+        with patch("app.quality_run.create_llm_client") as factory:
+            with self.assertRaises(EvaluationError):
+                evaluate_quality(self.secure, path, reader_env="DOMAIN_USER", answers=True)
+            factory.assert_not_called()
+        for changes in (dict(status="HISTORICAL_REFERENCE", filters={"document": {"document_id": "seq",
+                                                                                "revision": "v2.8"}}),
+                        dict(filters={"document": {"project": "other"}})):
+            path.write_text(json.dumps({**case, **changes}), encoding="utf8")
+            with self.assertRaises(EvaluationError):
+                evaluate_quality(self.secure, path, reader_env="DOMAIN_USER")
 
     def test_representative_questions(self):
         for question, domains in (

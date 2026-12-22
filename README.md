@@ -1,5 +1,7 @@
 # EquipmentRAG
 
+[Phase 7 검색·근거 평가](docs/PHASE7_QUALITY.md)에서 검색 방식 비교, 압축 후 필수 근거 확인, 답변 인용 검사와 회귀 평가를 실행할 수 있습니다.
+
 [Work · Equipment · Reference · Code 검색 기준](docs/KNOWLEDGE_DOMAINS.md)에서 폴더 구성, 현행본 전환, 형번·배포 확인과 이력 조회 방법을 설명합니다.
 
 [Agent 근거 검색과 MCP 연동](docs/AGENT_MCP.md)에서 문서·코드 선별, 원문 재조회, Windows 실행 예제를 확인할 수 있습니다.

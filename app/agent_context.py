@@ -78,7 +78,7 @@ def evidence_item(source: RagSource, text: str, retrieval_id: str) -> dict:
     return item
 
 
-def _size(items):
+def context_size(items):
     # Include identifiers, locators, JSON escaping and separators in the estimate.
     data = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
     ascii_count = len(data.encode("ascii", "ignore"))
@@ -136,7 +136,7 @@ def select_context(query, sources, budget: Budget, *, issue=None, history=False)
                                                       "compressed", "text", "code")))
         if key in seen:
             continue
-        chars, tokens = _size([*selected, item])
+        chars, tokens = context_size([*selected, item])
         if chars > budget.max_chars or tokens > budget.max_tokens:
             continue
         if not source.source_id or source.source_id in originals:
@@ -150,7 +150,7 @@ def select_context(query, sources, budget: Budget, *, issue=None, history=False)
     if status == "SUCCESS" and (not selected or missing):
         selected, originals = [], {}
         status = "INSUFFICIENT_EVIDENCE"
-    chars, tokens = _size(selected) if selected else (0, 0)
+    chars, tokens = context_size(selected) if selected else (0, 0)
     data = {
         "status": status, "sources": selected, "result_count": len(selected),
         "retrieval_id": retrieval_id if selected else None,

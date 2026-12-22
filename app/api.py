@@ -296,6 +296,9 @@ class ApiApplication:
             raise ApiRequestError("Outside approved read scope", status=403)
         return entry
 
+    # The offline evaluator observes the same authorized candidates and excerpts.
+    _select_context = staticmethod(select_context)
+
     def _agent_context(self, payload, kind, filters, top_k, owner, scope, ticket):
         keys = {"max_sources", "max_tokens", "max_chars", "compression"}
         _reject_unknown_keys(payload, keys | {"query", "source_type", "filters", "top_k", "history"})
@@ -324,7 +327,7 @@ class ApiApplication:
         if history and any(s.source_type != "document" or s.document_id != filters.document_id
                            or s.revision != filters.revision for s in sources):
             raise ApiRequestError("Historical edition mismatch", status=409)
-        result, originals = select_context(
+        result, originals = self._select_context(
             expand_aliases(query, self._config.search.term_aliases), sources, budget, issue=issue, history=history
         )
         result["scope"] = scope
