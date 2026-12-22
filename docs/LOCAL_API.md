@@ -1,6 +1,7 @@
 # EquipmentRAG Local API
 
 [Agent 근거 검색과 MCP 연동](AGENT_MCP.md)에서 문서·코드 선별, 원문 재조회, Windows 실행 예제를 확인할 수 있습니다.
+외부 Agent는 [답변 검증](AGENT_MCP.md#외부-agent의-답변-검증)에 따라 `POST /v1/verify-evidence`로 검색 ID와 초안을 보낼 수 있습니다.
 
 Phase 18 API는 Context Orchestrator나 사내 도구가 EquipmentRAG 검색과 답변 기능을
 JSON으로 호출할 수 있게 합니다. 외부 Web Framework를 추가하지 않으며 Python 표준

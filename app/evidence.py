@@ -24,7 +24,7 @@ _VALUE = re.compile(
     r"(?P<unit>milliseconds?|msec|ms|µs|us|sec|rpm|mm|cm|kPa|MPa|bar|Hz|°C|℃|%|[A-Za-zµ°]+|초|분|시간|회|도)?"
     r"\s{0,4}(?P<after>초과|미만|이상|이하)?(?![A-Za-z0-9_])"
 )
-_OPS = {"초과": ">", "이상": ">=", "미만": "<", "이하": "<=", "≥": ">=", "≤": "<="}
+COMPARISONS = {"초과": ">", "이상": ">=", "미만": "<", "이하": "<=", "≥": ">=", "≤": "<="}
 
 
 def alarm_hits(question, sources):
@@ -50,7 +50,19 @@ def supporting_hits(question, sources):
 def _values(text):
     for match in _VALUE.finditer(ALARM.sub("", text)):
         op = match["before"] or match["after"]
-        yield match["number"], match["unit"], _OPS.get(op, op)
+        yield match["number"], match["unit"], COMPARISONS.get(op, op)
+
+
+def value_issue(value, supported):
+    """Keep the number, unit and comparison bound together, without conversion."""
+    number, unit, _ = value
+    if value in supported:
+        return None
+    if not any(n == number for n, _, _ in supported):
+        return "VALUE_MISMATCH"
+    if not any(n == number and u == unit for n, u, _ in supported):
+        return "UNIT_MISMATCH"
+    return "CONDITION_MISMATCH"
 
 
 _PARAMETER = re.compile(
@@ -120,7 +132,6 @@ def answer_issue(content, finish, sources, *, strict=False, question=""):
         for number, unit, op in _values(claim):
             if not (unit or op or strict):
                 continue
-            if not any(n == number and u == unit and (op == bound)
-                       for n, u, bound in values):
+            if value_issue((number, unit, op), values):
                 return "unsupported_claim"
     return None

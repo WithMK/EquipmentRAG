@@ -35,7 +35,8 @@ read_access:
 - POST /v1/scope에 빈 JSON 객체를 보내면 해당 키의 scope를 받는다. equipment, project, repository, software_build, generation을 서버 등록값과 대조한다. 검색과 답변에도 같은 scope가 포함된다.
 - POST /v1/retrieve와 /v1/answer는 project가 있으면 document, repository가 있으면 code, 둘 다 있으면 all을 허용한다. 기본값 all에 주의한다. 서버는 설비와 소유 범위를 고정한다. 문서는 active, 최신, 식별자·개정이 있는 자료만 반환한다. 구판 revision을 요청해도 이 조건은 유지된다.
 - allow_answer는 기본 false다. 보호 모드에서는 conversation과 retrieval_query를 받지 않는다. 웹은 키를 메모리 내 입력란에만 보관한다. 다른 사용자는 브라우저 세션을 분리한다.
-- Hermes는 검색 전용 키로 /v1/retrieve를 호출한다. 자체 생성 답변은 Hermes와 호출자가 따로 검증한다. 동일한 설비/빌드가 사용되도록 포털과 Hermes의 RAG 주소 및 검색 키를 일치시킨다. 서로 다른 사용자 집단은 인스턴스와 기록 저장소도 분리한다.
+- Hermes는 검색 전용 키로 /v1/retrieve를 호출한다. 이 경로의 자체 생성 답변은 Hermes와 호출자가 따로 검증한다. 동일한 설비/빌드가 사용되도록 포털과 Hermes의 RAG 주소 및 검색 키를 일치시킨다. 서로 다른 사용자 집단은 인스턴스와 기록 저장소도 분리한다.
+- /v1/context로 얻은 검색 ID는 동일한 읽기 권한과 색인에서 /v1/verify-evidence에 사용할 수 있다. [외부 Agent 답변 검증](AGENT_MCP.md#외부-agent의-답변-검증)은 초안을 생성하지 않으므로 검색 전용 키로 호출할 수 있다.
 
 ## 보류 계약
 
