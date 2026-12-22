@@ -106,6 +106,11 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(data["profiles"]["lexical"]["metrics"]["diagnostics"]["token_limit"], 5)
 
+    def test_overlapping_outputs_never_write_a_private_report_to_the_share_path(self):
+        status, _ = self.cli("--output", str(self.output), "--share-output", str(self.output))
+        self.assertEqual(status, 2)
+        self.assertFalse(self.output.exists())
+
     def test_share_output_excludes_identifiers_and_free_text(self):
         self.write(dict(id="SECRET_CASE_123", query="E-7310", expected=[{"domain": "code"}]))
         status, printed = self.cli("--dataset", str(self.data), "--share-output", str(self.output), "--require-all")

@@ -322,6 +322,9 @@ def add_arguments(parser):
 
 
 def command(args):
+    if (args.output and args.share_output
+            and Path(args.output).expanduser().resolve() == Path(args.share_output).expanduser().resolve()):
+        raise EvaluationError("Use different paths for the local and aggregate reports")
     minimums = {k[4:]: v for k, v in vars(args).items() if k.startswith("min_") and v is not None}
     if any(not 0 <= v <= 1 for v in minimums.values()):
         raise EvaluationError("Minimum rates must be between 0 and 1")
