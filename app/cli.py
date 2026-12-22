@@ -11,7 +11,7 @@ from typing import Any
 from dataclasses import replace
 
 from app.api import ApiRequestError, serve as serve_api
-from app import __version__, generations
+from app import __version__, generations, quality_run
 from app.integrity import IntegrityError
 from app.embedding.embedding_service import EmbeddingError
 from app.vectorstore.chroma_store import VectorStoreError
@@ -709,6 +709,9 @@ def build_parser() -> argparse.ArgumentParser:
     baseline.add_argument("--json", action="store_true")
     baseline.set_defaults(handler=_run_baseline)
 
+    quality_run.add_arguments(commands.add_parser(
+        "quality", help="Compare ranked retrieval and actual agent evidence against a local JSONL dataset",
+    ))
     evaluate = commands.add_parser(
         "evaluate",
         help="Measure offline retrieval quality from a JSONL dataset",

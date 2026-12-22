@@ -1,5 +1,7 @@
 # Retrieval 품질 평가
 
+[Phase 7 검색·근거 평가](PHASE7_QUALITY.md)에서 검색 방식 비교, 압축 후 필수 근거 확인, 답변 인용 검사와 회귀 평가를 실행할 수 있습니다.
+
 Phase 19 평가 기능은 정답으로 기대하는 Source가 검색 결과 상위 K개 안에 들어오는지
 측정합니다. LLM 답변 문장을 평가하는 기능이 아니므로 LLM Server를 실행하지 않아도
 됩니다. Embedding 모델과 이미 생성된 ChromaDB Index는 필요합니다.

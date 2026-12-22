@@ -541,6 +541,10 @@ class RagService:
             raise
         except Exception as exc:
             raise RagError(f"Semantic {self._source_type} retrieval failed") from exc
+        return self._finish_retrieval(normalized_query, sources, filters, limit, by_unit, _for_answer)
+
+    def _finish_retrieval(self, normalized_query, sources, filters, limit, by_unit, _for_answer):
+        """Apply the same read, ranking and conflict checks to every candidate set."""
         if self._config.read_access:
             sources = tuple(
                 replace(s, file_path="", relative_path=s.file_name if s.source_type == "document" else s.relative_path)

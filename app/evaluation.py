@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from app.api import ApiRequestError, build_json_filters
 from app.config import AppConfig
@@ -32,6 +33,8 @@ _MATCH_FIELDS = {
     "slide",
     "sheet",
     "cell_range",
+    "unit", "document_id", "domain", "manufacturer", "model_number",
+    "equipment", "project", "repository", "author", "created_date", "contains",
 }
 _PATH_FIELDS = {"relative_path"}
 
@@ -165,6 +168,14 @@ def search_settings(config: AppConfig) -> dict[str, object]:
 
 
 def load_evaluation_dataset(path: Path) -> tuple[EvaluationCase, ...]:
+    return read_cases(path, _parse_case)
+
+
+CaseT = TypeVar("CaseT", bound=EvaluationCase)
+
+
+def read_cases(path: Path, parse: Callable[[object, int], CaseT]) -> tuple[CaseT, ...]:
+    """Share the input size, encoding and unique ID checks with context evaluation."""
     source = path.expanduser().resolve(strict=False)
     try:
         stat = source.stat()
@@ -179,7 +190,7 @@ def load_evaluation_dataset(path: Path) -> tuple[EvaluationCase, ...]:
     except (OSError, UnicodeError) as exc:
         raise EvaluationError(f"Unable to read evaluation dataset: {source}") from exc
 
-    cases: list[EvaluationCase] = []
+    cases: list[CaseT] = []
     identifiers: set[str] = set()
     for line_number, raw_line in enumerate(lines, 1):
         if not raw_line.strip():
@@ -190,7 +201,7 @@ def load_evaluation_dataset(path: Path) -> tuple[EvaluationCase, ...]:
             raise EvaluationError(
                 f"Invalid JSON on evaluation line {line_number}"
             ) from exc
-        case = _parse_case(value, line_number)
+        case = parse(value, line_number)
         if case.case_id in identifiers:
             raise EvaluationError(f"Duplicate evaluation id: {case.case_id}")
         identifiers.add(case.case_id)
@@ -285,7 +296,7 @@ def format_evaluation_report(report: EvaluationReport) -> str:
     return "\n".join(lines)
 
 
-def _parse_case(value: object, line_number: int) -> EvaluationCase:
+def _parse_case(value: object, line_number: int, *, allow_empty=False) -> EvaluationCase:
     if not isinstance(value, Mapping):
         raise EvaluationError(f"Evaluation line {line_number} must be a JSON object")
     allowed = {"id", "query", "source_type", "top_k", "filters", "expected"}
@@ -321,7 +332,7 @@ def _parse_case(value: object, line_number: int) -> EvaluationCase:
             f"filters on evaluation line {line_number} must be an object"
         )
     raw_expected = value.get("expected")
-    if not isinstance(raw_expected, list) or not raw_expected:
+    if not isinstance(raw_expected, list) or (not raw_expected and not allow_empty):
         raise EvaluationError(
             f"expected on evaluation line {line_number} must be a non-empty array"
         )
@@ -361,6 +372,8 @@ def _parse_expected(
             raise EvaluationError(
                 f"expected {field_name} on line {line_number} must be non-empty"
             )
+        if field_name == "domain" and field_value not in {"work", "equipment", "reference", "code"}:
+            raise EvaluationError(f"Invalid expected domain on line {line_number}")
         result[field_name] = field_value
     return result
 
@@ -413,8 +426,29 @@ def _score_case(
     )
 
 
+def contains_text(text: str, phrase: str) -> bool:
+    """Literal evidence check with whitespace folding and whole ASCII identifiers/numbers."""
+    value = " ".join(phrase.casefold().split())
+    if not value:
+        return False
+    left = r"(?<![a-z0-9_])" if value[0].isascii() and value[0].isalnum() else ""
+    right = r"(?![a-z0-9_])" if value[-1].isascii() and value[-1].isalnum() else ""
+    if value[0].isdigit():
+        left += r"(?<![0-9][.,])(?<![-+])"
+    if value[-1].isdigit():
+        right += r"(?![.,][0-9])"
+    if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", value):
+        left += r"(?<!-)"
+        right += r"(?!-[a-z0-9])"
+    return bool(re.search(left + re.escape(value) + right, " ".join(text.casefold().split())))
+
+
 def _matches(source: RagSource, expected: Mapping[str, str | int]) -> bool:
     for field_name, expected_value in expected.items():
+        if field_name == "contains":
+            if not contains_text(source.code, expected_value):
+                return False
+            continue
         actual = getattr(source, field_name)
         if isinstance(expected_value, str):
             actual_value = str(actual).strip()
