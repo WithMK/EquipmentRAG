@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Protocol
 
+from app.index_guard import check_read
 from app.config import AppConfig, ConfigError, load_config
 from app.embedding.embedding_service import EmbeddingError, LocalEmbeddingService
 from app.vectorstore.chroma_store import (
@@ -88,6 +89,8 @@ class CodeSearchResult:
     file_hash: str
     modified_time: str
     code: str
+    equipment: str = ""
+    repository: str = ""
 
     def to_dict(self, *, include_code: bool = True) -> dict[str, object]:
         payload = asdict(self)
@@ -107,7 +110,7 @@ class SemanticCodeSearch:
         vector_store: VectorSearchProvider | None = None,
     ) -> None:
         self._config = config
-        self._embedding = embedding or LocalEmbeddingService(config.embedding)
+        self._embedding = embedding or LocalEmbeddingService.shared(config.embedding)
         self._vector_store = vector_store
 
     def search(
@@ -117,6 +120,7 @@ class SemanticCodeSearch:
         top_k: int | None = None,
         filters: CodeSearchFilters | None = None,
     ) -> list[CodeSearchResult]:
+        check_read(self._config, "code", SearchError)
         if not isinstance(query, str) or not query.strip():
             raise SearchError("query must be a non-empty string")
         limit = self._config.search.top_k if top_k is None else top_k
@@ -148,6 +152,7 @@ class SemanticCodeSearch:
         top_k: int,
         filters: CodeSearchFilters | None = None,
     ) -> list[CodeSearchResult]:
+        check_read(self._config, "code", SearchError)
         if not isinstance(query, str) or not query.strip():
             raise SearchError("query must be a non-empty string")
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
@@ -211,6 +216,8 @@ class SemanticCodeSearch:
             chunk_index=metadata.chunk_index,
             file_hash=metadata.file_hash,
             modified_time=metadata.modified_time,
+            equipment=metadata.equipment,
+            repository=metadata.repository,
             code=match.document,
         )
 

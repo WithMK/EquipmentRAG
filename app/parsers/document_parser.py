@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import hashlib
 from datetime import date, datetime
 from typing import Any, Protocol
@@ -51,7 +52,7 @@ def build_normalized_document(
         document_status=_string(metadata.get("document_status")) or "active",
         is_latest=_boolean(metadata.get("is_latest"), default=True),
         created_date=_date_string(metadata.get("created_date"))
-        or detected_created_date,
+        or ("" if metadata.get("domain") == "work" else detected_created_date),
         modified_date=_date_string(metadata.get("modified_date"))
         or source.modified_time,
         file_hash=source.file_hash,
@@ -63,12 +64,32 @@ def read_text_document(source: DocumentSourceFile) -> str:
         raw = source.path.read_bytes()
     except OSError as exc:
         raise DocumentParseError(f"Unable to read document: {source.path}") from exc
-    for encoding in ("utf-8-sig", "utf-16", "cp949"):
+    # Never guess UTF-16 from an even byte count. Many CP949 byte sequences
+    # are also legal (but meaningless) native-endian UTF-16.
+    encoding = source.metadata.get("encoding", "auto")
+    if not isinstance(encoding, str) or encoding.lower() not in {
+        "auto", "utf-8", "utf-16-le", "utf-16-be", "cp949",
+    }:
+        raise DocumentParseError(f"Unsupported text encoding: {source.relative_path}")
+    if raw.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        raise DocumentParseError(f"Unsupported UTF-32: {source.relative_path}")
+    if raw.startswith(codecs.BOM_UTF8):
+        candidates = ("utf-8-sig",)
+    elif raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        candidates = ("utf-16",)
+    elif encoding.lower() == "auto":
+        candidates = ("utf-8", "cp949")
+    else:
+        candidates = (encoding.lower(),)
+    for codec in candidates:
         try:
-            return raw.decode(encoding)
+            text = raw.decode(codec)
         except UnicodeDecodeError:
             continue
-    raise DocumentParseError(f"Unable to decode text document: {source.path}")
+        if "\x00" in text:
+            break
+        return text
+    raise DocumentParseError(f"Unable to decode text document: {source.relative_path}")
 
 
 def _document_id(relative_path: str) -> str:

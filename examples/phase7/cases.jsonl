@@ -1,0 +1,12 @@
+{"id":"q01","query":"4분할 제품을 PreAlign에서 Table로 몇 개씩 이송하나?","expected":[{"domain":"equipment","document_id":"seq","revision":"v2.9","contains":"Table로 1개씩 이송"}],"forbidden":[{"document_id":"seq","revision":"v2.8"},{"document_id":"seq","revision":"v3.0"}],"answer_contains":["1개씩"],"answer_excludes":["Table로 4개씩"]}
+{"id":"q02","query":"PreHeating을 왜 삭제했나?","expected":[{"domain":"work","created_date":"2026-12-01","contains":"히팅 통합"},{"domain":"equipment","revision":"v2.9","contains":"PreHeating 삭제"}],"answer_contains":["히팅 통합"]}
+{"id":"q03","query":"현재 장착된 모터의 허용 토크는 얼마인가?","expected":[{"domain":"equipment","model_number":"TK-A12"},{"domain":"reference","manufacturer":"모의","model_number":"TK-A12","contains":"3 Nm"}],"forbidden":[{"model_number":"TK-A12-P"}],"answer_contains":["3 Nm"],"answer_excludes":["8 Nm"]}
+{"id":"q04","query":"진공 감지 실패 시 실제 SW는 어떻게 처리하나?","expected":[{"domain":"code","method_name":"CheckVacuum"},{"domain":"equipment","contains":"E-731"}],"warnings":["DEPLOYMENT_UNCONFIRMED"]}
+{"id":"q05","query":"협력업체와 합의한 사항이 반영됐나?","expected":[{"domain":"work","contains":"합의"},{"domain":"equipment","contains":"반영"},{"domain":"code","contains":"반영"}]}
+{"id":"q06","query":"전 개정 대비 무엇이 바뀌었나?","expected":[{"domain":"equipment","revision":"v2.9"},{"domain":"work","contains":"변경 요청"}]}
+{"id":"q07","query":"PreAlign 이송","source_type":"document","filters":{"document":{"document_id":"seq","revision":"v2.8"}},"status":"HISTORICAL_REFERENCE","expected":[{"domain":"equipment","revision":"v2.8","document_status":"obsolete","contains":"PreHeating 이후"}]}
+{"id":"q08","query":"PreAlign 이송","source_type":"document","filters":{"document":{"document_id":"seq","revision":"v3.0"}},"status":"REVISION_CONFLICT"}
+{"id":"q09","query":"E-7310","status":"NO_EVIDENCE","forbidden":[{"contains":"E-731"}]}
+{"id":"q10","query":"CheckVacuum 구현","source_type":"code","expected":[{"domain":"code","file_name":"Loader.cs","method_name":"CheckVacuum","contains":"return sensor"}],"answer_contains":["CheckVacuum"]}
+{"id":"q11","query":"장착된 모터의 정격 토크","source_type":"document","filters":{"document":{"domain":"equipment"}},"expected":[{"domain":"equipment","model_number":"TK-A12"}],"warnings":["MATCHING_REFERENCE_MISSING"]}
+{"id":"q12","query":"TK-A12 정격 토크","source_type":"document","filters":{"document":{"domain":"reference"}},"expected":[{"domain":"reference","model_number":"TK-A12","contains":"3 Nm"}],"forbidden":[{"model_number":"TK-A12-P"}]}

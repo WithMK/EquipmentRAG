@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+from app.retrieval.terms import axes, fts_terms, signal_ids
 from app.models.document_models import DocumentChunkMetadata
 from app.vectorstore.chroma_store import ChunkMetadata, MetadataCodec, VectorRecord
 
@@ -54,7 +55,8 @@ _SCHEMA_VERSION = 1
 class SQLiteFtsStore:
     """Store chunk text and metadata in a serverless, incremental FTS5 index."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, equipment_terms: bool = True) -> None:
+        self._equipment_terms = equipment_terms
         self._path = path.expanduser().resolve(strict=False)
         self._connection: sqlite3.Connection | None = None
         self._lock = RLock()
@@ -147,18 +149,13 @@ class SQLiteFtsStore:
             raise LexicalStoreError("records must be a sequence")
         if not records:
             raise LexicalStoreError("records must not be empty")
-        values = [self._record_row(record) for record in records]
-        ids = [value[0] for value in values]
+        ids = [_non_empty(record.id, "record.id") for record in records]
         if len(set(ids)) != len(ids):
             raise LexicalStoreError("records must not contain duplicate ids")
         connection = self._get_connection()
-        placeholders = ",".join("?" for _ in ids)
         try:
             with self._lock, connection:
-                connection.execute(
-                    f"DELETE FROM chunks_fts WHERE chunk_id IN ({placeholders})",
-                    ids,
-                )
+                self._delete_batches(connection, ids)
                 connection.executemany(
                     """
                     INSERT INTO chunks_fts(
@@ -169,25 +166,34 @@ class SQLiteFtsStore:
                         search_text
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    values,
+                    (self._record_row(record) for record in records),
                 )
         except sqlite3.Error as exc:
             raise LexicalStoreError("Unable to upsert lexical records") from exc
-        return len(values)
+        return len(ids)
+
+    @staticmethod
+    def _delete_batches(connection, ids):
+        # Stay below SQLite's per-statement parameter limit on Windows too.
+        size = max(1, min(900, connection.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)))
+        deleted = 0
+        for start in range(0, len(ids), size):
+            batch = ids[start:start + size]
+            placeholders = ",".join("?" for _ in batch)
+            cursor = connection.execute(
+                f"DELETE FROM chunks_fts WHERE chunk_id IN ({placeholders})", batch
+            )
+            deleted += max(0, cursor.rowcount)
+        return deleted
 
     def delete_by_ids(self, ids: Sequence[str]) -> int:
         values = _validated_ids(ids)
         connection = self._get_connection()
-        placeholders = ",".join("?" for _ in values)
         try:
             with self._lock, connection:
-                cursor = connection.execute(
-                    f"DELETE FROM chunks_fts WHERE chunk_id IN ({placeholders})",
-                    values,
-                )
+                return self._delete_batches(connection, values)
         except sqlite3.Error as exc:
             raise LexicalStoreError("Unable to delete lexical records") from exc
-        return max(0, int(cursor.rowcount))
 
     def delete_by_equipment(self, equipment: str) -> int:
         return self.delete_where({"equipment": _non_empty(equipment, "equipment")})
@@ -236,7 +242,7 @@ class SQLiteFtsStore:
     ) -> list[LexicalSearchResult]:
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
             raise LexicalStoreError("top_k must be a positive integer")
-        match_query = _match_query(query)
+        match_query = _match_query(query, equipment_terms=self._equipment_terms)
         if not match_query:
             return []
         clauses = ["chunks_fts MATCH ?"]
@@ -285,7 +291,7 @@ class SQLiteFtsStore:
             for key in (
                 "file_name", "relative_path", "class_name", "method_name",
                 "title", "section", "subsection", "sheet", "cell_range",
-                "document_type", "revision",
+                "document_type", "revision", "model_number", "manufacturer", "author", "unit",
             )
             if metadata.get(key)
         )
@@ -346,20 +352,30 @@ def _filter_sql(filters: Mapping[str, Any]) -> tuple[list[str], list[Any]]:
     clauses: list[str] = []
     parameters: list[Any] = []
     for key, value in filters.items():
-        if key not in _FILTER_COLUMNS:
+        if key not in _FILTER_COLUMNS and key not in {"domain", "model_number", "manufacturer"}:
             raise LexicalStoreError(f"Unsupported lexical filter: {key}")
         if isinstance(value, bool):
             value = int(value)
         elif not isinstance(value, (str, int, float)):
             raise LexicalStoreError(f"Invalid lexical filter value: {key}")
-        clauses.append(f"{key} = ?")
+        if key == "document_id":
+            clauses.append("(document_id = ? OR json_extract(metadata_json, '$.family_id') = ?)")
+            parameters.append(value)
+        elif key not in _FILTER_COLUMNS:
+            clauses.append(f"json_extract(metadata_json, '$.{key}') = ?")
+        else:
+            clauses.append(f"{key} = ?")
         parameters.append(value)
     return clauses, parameters
 
 
-def _match_query(query: str) -> str:
+def _match_query(query: str, *, equipment_terms: bool = True) -> str:
     if not isinstance(query, str) or not query.strip():
         raise LexicalStoreError("query must be a non-empty string")
+    if equipment_terms:
+        # Terms contain only letters, digits and underscores. Keep Latin IDs exact.
+        return " OR ".join(f'"{term}"' for term in fts_terms(query))
+    # Frozen R0 audit path for reproducible before/after measurement.
     identifiers = _IDENTIFIER_PATTERN.findall(query)
     remainder = _IDENTIFIER_PATTERN.sub(" ", query)
     tokens = [
@@ -377,6 +393,8 @@ def _normalized_search_text(value: str) -> str:
         token.replace("-", "").replace(".", "").casefold()
         for token in re.findall(r"[A-Za-z][A-Za-z0-9_.-]*\d[A-Za-z0-9_.-]*", value)
     ]
+    # Store compact tokens separately so a Korean particle never hides a tag.
+    aliases.extend(sorted(axes(value) | signal_ids(value)))
     return value + (" " + " ".join(aliases) if aliases else "")
 
 

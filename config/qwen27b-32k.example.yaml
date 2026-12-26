@@ -1,0 +1,97 @@
+launcher:
+  namespace: station
+  project: Local
+  port: 18765
+  scan_seconds: 15
+equipment:
+  name: LocalStation
+
+source:
+  path: ./empty/code
+  include_extensions:
+    - .cs
+  exclude_directories:
+    - bin
+    - obj
+    - .git
+    - .vs
+    - Debug
+    - Release
+    - packages
+  chunk_size: 4000
+  chunk_overlap: 400
+
+document:
+  enabled: true
+  source_paths:
+    - ./empty/folder
+  extensions:
+    - .docx
+    - .pdf
+    - .pptx
+    - .xlsx
+    - .md
+    - .txt
+  exclude_directories:
+    - .git
+    - .vs
+    - archive
+  chunk_size: 1100
+  chunk_overlap: 150
+  collection_name: document_chunks
+
+visual:
+  enabled: false
+  tesseract_path: null
+  languages: kor+eng
+  timeout_seconds: 60
+  pdf_dpi: 200
+  pdf_ocr: true
+  pptx_image_ocr: true
+  xlsx_chart_extraction: true
+
+embedding:
+  model_path: ./models/bge-m3
+  batch_size: 4
+  device: cuda:0
+  precision: float16
+  vram_limit_mib: 6144
+  cpu_fallback: true
+  normalize_embeddings: true
+
+chromadb:
+  path: ./db/chroma
+  collection_name: equipment_code
+
+search:
+  top_k: 5
+  mode: hybrid
+  candidate_multiplier: 4
+  semantic_weight: 0.7
+  lexical_weight: 0.3
+  exact_match_enabled: true
+  lexical_backend: sqlite_fts5
+  lexical_path: ./db/lexical/search.db
+  rrf_k: 60
+  # Optional site vocabulary, e.g. {VAC: [진공, vacuum], 원점: [home]}
+  term_aliases: {}
+  # base (batch 2), nano (batch 8), or "off". Restart after changes.
+  reranker: base
+  reranker_precision: bfloat16
+  reranker_cpu_fallback: true
+  reranker_weight: 0.5
+  reranker_device: cuda:0
+
+llm:
+  # Existing single-slot llama-server with --alias Qwen3.8-27B -c 32768 -np 1
+  provider: llama_cpp
+  base_url: http://127.0.0.1:8000/v1
+  model: Qwen3.8-27B
+  context_tokens: 32768
+  output_tokens: 4096
+  safety_tokens: 1024
+  request_timeout_seconds: 120
+
+logging:
+  level: INFO
+  path: ./logs/equipment_rag.log

@@ -7,13 +7,16 @@ import hashlib
 import json
 import os
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 
 from app.chunkers.document_chunker import DocumentChunker
+from app.index_guard import check_write, publishing, verify_skipped
 from app.config import AppConfig, ChromaConfig, DocumentConfig, load_config
+from app.embedding.batches import embed_batches
 from app.embedding.embedding_service import EmbeddingError, LocalEmbeddingService
 from app.indexer import IndexReport
 from app.models.document_models import (
@@ -23,6 +26,7 @@ from app.models.document_models import (
     NormalizedDocument,
 )
 from app.ocr.tesseract import TesseractOcrProvider
+from app.ownership import conflicts, legacy_key as _chunk_id, publication_key
 from app.parsers.document_parser import DocumentParseError
 from app.parsers.document_parsers import DocumentParserRegistry
 from app.parsers.document_scanner import DocumentScanError, DocumentScanner
@@ -106,13 +110,13 @@ class IncrementalDocumentIndexer:
         document = _require_document_config(config)
         self._config = config
         self._document = document
-        self._scanner = scanner or DocumentScanner(document)
+        self._scanner = scanner or DocumentScanner(document, strict=True)
         self._parsers = parsers or _build_parser_registry(config)
         self._chunker = chunker or DocumentChunker(
             document.chunk_size,
             document.chunk_overlap,
         )
-        self._embedding = embedding or LocalEmbeddingService(config.embedding)
+        self._embedding = embedding or LocalEmbeddingService.shared(config.embedding)
         self._vector_store = vector_store
         self._lexical_store = lexical_store
         self._state_path = state_path or _default_state_path(config, document)
@@ -124,10 +128,11 @@ class IncrementalDocumentIndexer:
     def prepare_records(self, source: DocumentSourceFile) -> list[VectorRecord]:
         """Parse and embed one owned upload without scanning or deleting other files."""
         prepared = self._prepare({source.relative_path: source}, [source.relative_path])
-        return self._embed(prepared)[source.relative_path]
+        return self._embed(prepared, managed=True)[source.relative_path]
 
     def replace_records(self, records: Sequence[VectorRecord], owned_ids: set[str]) -> None:
         """Retry-safe convergence of both indexes; caller journals owned IDs first."""
+        check_write(self._config, "document", DocumentIndexerError)
         stale = tuple(owned_ids - {record.id for record in records})
         for store in (self._get_vector_store(), self._get_lexical_store()):
             if store is not None:
@@ -141,22 +146,24 @@ class IncrementalDocumentIndexer:
 
     def delete_records(self, owned_ids: Sequence[str]) -> None:
         """Remove only journal-owned chunks from both search indexes."""
+        check_write(self._config, "document", DocumentIndexerError)
         if not owned_ids:
             return
-        # Maintenance needs the persisted dimension, not a loaded embedding
-        # model. Do not cache this handle: later writes must still validate the
-        # configured model's dimension through _get_vector_store().
-        vector = self._vector_store
-        if vector is None:
-            vector = PersistentChromaStore(
-                ChromaConfig(self._config.chromadb.path, self._document.collection_name),
-                None, metadata_type=DocumentChunkMetadata,
-            )
-        for store in (vector, self._get_lexical_store()):
-            if store is not None:
+        lexical = self._get_lexical_store()
+        if self._vector_store is not None:
+            self._vector_store.delete_by_ids(owned_ids)
+        else:
+            # Keep this short-lived client separate from the writer, which
+            # must validate the model dimension on its first real upsert.
+            config = ChromaConfig(self._config.chromadb.path, self._document.collection_name)
+            with closing(PersistentChromaStore(config, None, metadata_type=DocumentChunkMetadata)) as store:
                 store.delete_by_ids(owned_ids)
+        if lexical is not None:
+            lexical.delete_by_ids(owned_ids)
 
     def run(self, *, dry_run: bool = False, full_reindex: bool = False) -> IndexReport:
+        if not dry_run:
+            check_write(self._config, "document", DocumentIndexerError)
         try:
             sources = self._scanner.scan()
         except DocumentScanError as exc:
@@ -166,6 +173,15 @@ class IncrementalDocumentIndexer:
             raise DocumentIndexerError("Document scanner returned duplicate paths")
 
         previous, state_exists = self._load_state()
+        try:
+            issues = conflicts(
+                sources, self._config.equipment.name,
+                versioned=bool(self._config.generation_root), previous=previous,
+            )
+        except DocumentParseError as exc:
+            raise DocumentIndexerError(str(exc)) from exc
+        if issues:
+            raise DocumentIndexerError(f"Conflicting document ownership: {issues}")
         fingerprint = _settings_fingerprint(self._config, self._document)
         settings_changed = (
             state_exists and previous.settings_fingerprint != fingerprint
@@ -198,8 +214,17 @@ class IncrementalDocumentIndexer:
                 sorted(current_paths - set(new) - set(changed), key=str.casefold)
             )
 
+        if not dry_run:
+            verify_skipped(self._config, "document", previous, skipped,
+                           self._lexical_store, DocumentIndexerError)
         to_index = tuple((*new, *changed, *reindexed))
         prepared = self._prepare(current, to_index)
+        for source, _, chunks in prepared:
+            old = previous.files.get(source.relative_path)
+            if not chunks and (self._config.generation_root or (old and old.chunk_ids)):
+                raise DocumentIndexerError(
+                    f"No extractable content in {source.relative_path}. Check the source or OCR."
+                )
         prepared_count = sum(len(chunks) for _, _, chunks in prepared)
         reason = _reindex_reason(full_reindex, settings_changed, state_exists)
         if dry_run:
@@ -219,40 +244,42 @@ class IncrementalDocumentIndexer:
             )
 
         records_by_file = self._embed(prepared)
-        deleted_count, upserted_count = self._persist(
-            prepared,
-            records_by_file,
-            previous,
-            state_exists,
-            effective_full,
-            deleted,
-            changed,
-        )
-        self._persist_lexical(
-            prepared,
-            records_by_file,
-            previous,
-            state_exists,
-            effective_full,
-            deleted,
-            changed,
-        )
-        next_files = {path: previous.files[path] for path in skipped}
-        for source, _, _ in prepared:
-            records = records_by_file[source.relative_path]
-            next_files[source.relative_path] = DocumentFileState(
-                state_hash=source.state_hash,
-                file_path=str(source.path),
-                chunk_ids=tuple(record.id for record in records),
+        with publishing(self._config, "document", DocumentIndexerError,
+                        self._state_path, previous, state_exists):
+            deleted_count, upserted_count = self._persist(
+                prepared,
+                records_by_file,
+                previous,
+                state_exists,
+                effective_full,
+                deleted,
+                changed,
             )
-        self._write_state(
-            DocumentIndexState(
-                equipment=self._config.equipment.name,
-                collection_name=self._document.collection_name,
-                settings_fingerprint=fingerprint,
-                files=next_files,
+            self._persist_lexical(
+                prepared,
+                records_by_file,
+                previous,
+                state_exists,
+                effective_full,
+                deleted,
+                changed,
             )
-        )
+            next_files = {path: previous.files[path] for path in skipped}
+            for source, _, _ in prepared:
+                records = records_by_file[source.relative_path]
+                next_files[source.relative_path] = DocumentFileState(
+                    state_hash=source.state_hash,
+                    file_path=str(source.path),
+                    chunk_ids=tuple(record.id for record in records),
+                )
+            self._write_state(
+                DocumentIndexState(
+                    equipment=self._config.equipment.name,
+                    collection_name=self._document.collection_name,
+                    settings_fingerprint=fingerprint,
+                    files=next_files,
+                )
+            )
         return _report(
             False,
             effective_full,
@@ -287,7 +314,7 @@ class IncrementalDocumentIndexer:
                 )
                 chunks = self._chunker.chunk(document)
             except (DocumentParseError, ValueError) as exc:
-                raise DocumentIndexerError(f"Unable to prepare document: {path}") from exc
+                raise DocumentIndexerError(f"Unable to prepare document: {path} ({exc})") from exc
             prepared.append((source, document, chunks))
         return prepared
 
@@ -296,6 +323,7 @@ class IncrementalDocumentIndexer:
         prepared: Sequence[
             tuple[DocumentSourceFile, NormalizedDocument, list[DocumentChunk]]
         ],
+        *, managed: bool = False,
     ) -> dict[str, list[VectorRecord]]:
         flattened = [
             (source, document, index, chunk)
@@ -306,8 +334,9 @@ class IncrementalDocumentIndexer:
         if not flattened:
             return records
         try:
-            vectors = self._embedding.embed_documents(
-                [chunk.content for _, _, _, chunk in flattened]
+            vectors = embed_batches(
+                self._embedding, (chunk.content for _, _, _, chunk in flattened),
+                self._config.embedding.batch_size,
             )
         except EmbeddingError as exc:
             raise DocumentIndexerError("Unable to embed document chunks") from exc
@@ -328,6 +357,11 @@ class IncrementalDocumentIndexer:
                 project=document.project,
                 unit=document.unit,
                 document_type=document.document_type,
+                domain=source.metadata.get("domain", ""),
+                family_id=source.metadata.get("family_id", "") if managed else "",
+                model_number=str(source.metadata.get("model_number") or ""),
+                manufacturer=str(source.metadata.get("manufacturer") or ""),
+                author=str(source.metadata.get("author") or ""),
                 title=document.title,
                 revision=document.revision,
                 document_status=document.document_status,
@@ -347,7 +381,8 @@ class IncrementalDocumentIndexer:
             )
             records[source.relative_path].append(
                 VectorRecord(
-                    _chunk_id(document.equipment, document.document_id, index),
+                    publication_key(document, index) if self._config.generation_root or (metadata.domain and not managed)
+                    else _chunk_id(document.equipment, document.document_id, index),
                     chunk.content,
                     vector,
                     metadata,
@@ -574,6 +609,8 @@ def _settings_fingerprint(config: AppConfig, document: DocumentConfig) -> str:
     payload = {
         "state_version": _STATE_VERSION,
         "metadata_schema_version": _METADATA_SCHEMA_VERSION,
+        "text_decoder": 2,
+        "edition_keys": bool(config.generation_root),
         "source_paths": [str(path) for path in document.source_paths],
         "extensions": sorted(document.extensions),
         "exclude_directories": sorted(document.exclude_directories),
@@ -608,11 +645,6 @@ def _settings_fingerprint(config: AppConfig, document: DocumentConfig) -> str:
     }
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
-
-
-def _chunk_id(equipment: str, document_id: str, chunk_index: int) -> str:
-    identity = f"{equipment.casefold()}\0{document_id.casefold()}\0{chunk_index}"
-    return "document-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
 def _reindex_reason(full: bool, changed: bool, exists: bool) -> str:

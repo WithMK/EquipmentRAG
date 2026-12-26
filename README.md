@@ -1,11 +1,62 @@
 # EquipmentRAG
 
+[Phase 7.6 관리 화면](docs/LOCAL_UI.md)을 열려면 [Windows 실행 환경](docs/WINDOWS_LAUNCHER.md)을 준비한 뒤 `deploy\Start.bat`을 더블클릭하세요. 문서 등록부터 검색 품질 비교까지 브라우저에서 진행할 수 있습니다.
+
+[Phase 7.3 설비 식별자](docs/KNOWLEDGE_DOMAINS.md) · [7.4 검색 실패 진단](docs/PHASE7_QUALITY.md) · [7.5 자동 등록과 재색인](docs/WINDOWS_LAUNCHER.md)
+
+첫 등록 전에는 `deploy\Index.bat --preview`로 변경 목록을 확인합니다. 모의 설비 문항은 `python -m examples.phase7.demo --identifiers`로 시험합니다.
+
+[Phase 7.2 KURE 리랭커](docs/PHASE72_KURE.md)에서 Base GPU 기본값, Nano 전환과 실제 모델 시험 방법을 확인할 수 있습니다. BGE-M3와 선택한 리랭커가 6 GiB를 공유합니다. 신규 설정으로 검색하려면 선택한 KURE 폴더를 준비하거나 `search.reranker`를 `"off"`로 지정하세요.
+
+[Phase 7.1 GPU와 토큰 관리](docs/PHASE71_RESOURCES.md)에서 Qwen 27B 32K 서버 설정과 GPU 운영 절차를 확인할 수 있습니다.
+
+[Phase 7 검색·근거 평가](docs/PHASE7_QUALITY.md)에서 검색 방식 비교, 압축 후 필수 근거 확인, 답변 인용 검사와 회귀 평가를 실행할 수 있습니다.
+
+[Work · Equipment · Reference · Code 검색 기준](docs/KNOWLEDGE_DOMAINS.md)에서 폴더 구성, 현행본 전환, 형번·배포 확인과 이력 조회 방법을 설명합니다.
+
+[Agent 근거 검색과 MCP 연동](docs/AGENT_MCP.md)에서 문서·코드 선별, 원문 재조회, Windows 실행 예제를 확인할 수 있습니다.
+
+[Windows 공통 실행기](docs/WINDOWS_LAUNCHER.md)로 PC별 설정과 문서·DB를 소스 밖에 두고 같은 BAT 파일로 로컬 UI와 자동 색인을 실행할 수 있습니다.
+
 Windows 폐쇄망에서 C# 설비 제어 Source와 기술 문서를 색인하고 로컬 LLM으로
-검색·분석하기 위한 RAG 시스템입니다. 현재 개발본은 `0.3.0-rc.3`입니다.
+검색·분석하기 위한 RAG 시스템입니다. 현재 개발본은 `0.3.0-rc.5`입니다.
 
 [자료 등록·자동 인덱싱](docs/MANAGED_INGESTION.md): A/O가 전달한 파일을 영속 대기열로
 접수해 기존 문서 검색 인덱스에 반영합니다. `--ingestion-root`와 별도 인증 키로 활성화합니다.
 기존 오프라인 배포 Bundle 문서는 rc.2 기준이며 새 코드가 포함된 Bundle은 별도 생성해야 합니다.
+
+## Phase R4 · 폐쇄망 시범 운영
+
+[설치·진단·부하 시험·복원 절차](docs/OPERATIONS_R4.md)를 추가했습니다. `GET /health`로 서버 실행 여부를, `POST /v1/ready`로 승인된 질의의 검색 가능 여부를 확인합니다. Windows 설비 PC의 72시간 시험과 담당자 승인이 남아 있습니다.
+
+## Phase R3 · 설비 검색
+
+[설정과 재현 절차](docs/EVALUATION.md#phase-r3)에 따라 한국어 조사, 함수명과 알람 번호를 처리하고 현장 약어를 등록할 수 있습니다. 기본 검색 모드는 semantic입니다. FTS5와 순위 결합은 hybrid 모드에서 사용합니다.
+
+## Phase R2 · 근거와 읽기 권한
+
+[승인 범위 설정과 보류 사유](docs/READ_ACCESS.md)를 확인하세요. R1 발행본에 설비·프로젝트·저장소·빌드별 읽기 권한을 설정할 수 있습니다. 답변은 인용, 수치와 비교 조건을 검사하며 생성 장애 시 검색된 원문을 제공합니다.
+
+## Phase R1 · 색인 무결성과 복구
+
+[전환·복구 절차](docs/INDEX_INTEGRITY.md)를 먼저 확인하세요. 기존 폴더 색인은
+문서 ID 충돌과 미완료 쓰기를 차단합니다. 한글 디코더가 변경돼 기존 문서 색인은
+첫 실행에 전체 재색인 대상이 됩니다. 중지된 색인은 `python -m app check-index`로
+점검합니다. 전용 설정의 `generation_root`를 사용하면 새 세대를 별도로 검증하고
+전환하거나 직전 세대로 복귀할 수 있습니다. 관리형 업로드는 별도 저장소로 운용합니다.
+
+## Phase R0 · 검색 품질 기준선
+
+[분석 결과와 R0~R4 설계](docs/DOCUMENT_RAG_PLAN.md) · [R0 실행과 현장 평가](docs/EVALUATION.md#phase-r0) · [Office 검수 범위](docs/OFFICE_DOCUMENT_RAG_PLAN.md)
+
+기본 설정에서는 문서 색인이 꺼져 있고 검색 모드는 semantic입니다. 아래 합성 예제는
+운영 설정이나 모델 없이 원본 충돌과 키워드 검색 기준선을 확인합니다. 두 번째 명령은
+임시 SQLite DB만 사용하며 하이브리드 검색 정확도를 측정하지 않습니다.
+
+```powershell
+python -m app baseline --config examples/r0/config/hybrid.yaml --dataset examples/r0/cases.jsonl
+python -m examples.r0.fts_baseline
+```
 
 ## 현재 범위
 
@@ -498,7 +549,7 @@ python -m app chat `
 
 ## Phase 16: Hybrid Search와 선택적 Reranker
 
-기본 `semantic` 모드는 기존 벡터 검색 순위를 그대로 사용합니다. `hybrid` 모드에서
+리랭커를 끈 `semantic` 모드는 기존 벡터 검색 순위를 그대로 사용합니다. `hybrid` 모드에서
 `sqlite_fts5` Backend를 선택하면 다음 세 검색 채널을 서로 독립적으로 실행한 뒤
 RRF(Reciprocal Rank Fusion)로 병합합니다.
 
@@ -521,9 +572,9 @@ search:
   lexical_backend: sqlite_fts5
   lexical_path: ./data/lexical/equipment_fts.db
   rrf_k: 60
-  reranker_model_path: null
+  reranker: base
   reranker_weight: 0.5
-  reranker_device: null
+  reranker_device: cuda:0
 ```
 
 SQLite FTS5 Index는 별도 서버나 `rank_bm25` 메모리 재구축 없이 코드·문서 증분
@@ -631,7 +682,7 @@ Invoke-RestMethod http://127.0.0.1:8765/health
 영속 Memory와 Session 만료·삭제는 연결할 ContextManager의 책임으로 분리합니다.
 
 기본적으로 다른 PC에서 접근할 수 없는 `127.0.0.1`에만 바인딩합니다. 원격 바인딩은
-`--allow-remote` 없이는 거부되며, API 자체에는 인증이나 TLS가 없으므로 사내 Network에
+`--allow-remote`와 read_access가 필요합니다. 내장 서버는 TLS를 제공하지 않으므로 사내 Network에
 직접 노출하지 않습니다. 요청 형식과 Filter는
 [`docs/LOCAL_API.md`](docs/LOCAL_API.md)를 참고합니다.
 

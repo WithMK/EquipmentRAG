@@ -6,15 +6,23 @@ import argparse
 import json
 import re
 from collections.abc import Sequence
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
 from app.config import AppConfig, ConfigError, load_config
+from app.access import in_scope
+from app.knowledge import DOMAINS, axis_installation, part_axes, policy_warnings, preferences, rank_sources
+from app.evidence import HOLDS, answer_issue, context_issue, signal_hits, source_signals, supporting_hits
 from app.embedding.embedding_service import LocalEmbeddingService
 from app.llm.base import ChatMessage, LlmClient, LlmError, LlmResponse, LlmUsage
 from app.llm.factory import create_llm_client
+from app.llm.llama_client import TokenBudgetExceeded, TokenCounterUnavailable
 from app.models.document_models import DocumentChunkMetadata
+from app.retrieval.terms import (
+    ALARM, exact_hit, exact_terms as _exact_terms, expand_aliases, io_tags, query_terms, signal_ids, words,
+)
 from app.retrieval.document_retriever import (
     DocumentRetrievalError,
     DocumentRetriever,
@@ -154,6 +162,23 @@ class RagSource:
     lexical_score: float | None = None
     reranker_score: float | None = None
     exact_score: float | None = None
+    equipment: str = ""
+    repository: str = ""
+    project: str = ""
+    document_id: str = ""
+    unit: str = ""
+    is_latest: bool | None = None
+    domain: str = ""
+    model_number: str = ""
+    manufacturer: str = ""
+    author: str = ""
+    created_date: str = ""
+
+    def __post_init__(self):
+        if self.source_type == "code":
+            object.__setattr__(self, "domain", "code")
+        elif self.domain not in DOMAINS:
+            object.__setattr__(self, "domain", "")
 
     @classmethod
     def from_search_result(
@@ -174,6 +199,8 @@ class RagSource:
             start_line=result.start_line,
             end_line=result.end_line,
             code=result.code,
+            equipment=result.equipment,
+            repository=result.repository,
         )
 
     @classmethod
@@ -200,6 +227,16 @@ class RagSource:
             document_type=metadata.document_type,
             revision=metadata.revision,
             document_status=metadata.document_status,
+            equipment=metadata.equipment,
+            project=metadata.project,
+            document_id=metadata.family_id or metadata.document_id,
+            domain=metadata.domain,
+            manufacturer=metadata.manufacturer,
+            model_number=metadata.model_number,
+            author=metadata.author,
+            created_date=metadata.created_date,
+            unit=metadata.unit,
+            is_latest=metadata.is_latest,
             section=metadata.section,
             subsection=metadata.subsection,
             page=metadata.page,
@@ -271,12 +308,8 @@ class RagService:
             and config.search.lexical_path is not None
         ):
             self._lexical_store = SQLiteFtsStore(config.search.lexical_path)
-        if self._reranker is None and config.search.reranker_model_path is not None:
-            self._reranker = LocalCrossEncoderReranker(
-                config.search.reranker_model_path,
-                device=config.search.reranker_device,
-                batch_size=config.embedding.batch_size,
-            )
+        if self._reranker is None:
+            self._reranker = LocalCrossEncoderReranker.shared(config)
         try:
             if source_type == "all":
                 if search is not None:
@@ -284,7 +317,7 @@ class RagService:
                         "all mode requires code_search and document_search providers"
                     )
                 shared_embedding = (
-                    LocalEmbeddingService(config.embedding)
+                    LocalEmbeddingService.shared(config.embedding)
                     if code_search is None or document_search is None
                     else None
                 )
@@ -304,14 +337,7 @@ class RagService:
                 self._search = code_search or SemanticCodeSearch(config)
         except DocumentRetrievalError as exc:
             raise RagError(str(exc)) from exc
-        try:
-            self._llm_client = (
-                llm_client
-                if llm_client is not None
-                else create_llm_client(config.llm)
-            )
-        except LlmError as exc:
-            raise RagError(str(exc)) from exc
+        self._llm_client = llm_client
 
     def ask(
         self,
@@ -328,6 +354,9 @@ class RagService:
         max_tokens: int | None = None,
         conversation: Sequence[ChatMessage] = (),
         retrieval_query: str | None = None,
+        _read_window=None,
+        _checkpoint=None,
+        _deployment=None,
     ) -> RagAnswer:
         normalized_question = _validate_question(question)
         normalized_retrieval_query = (
@@ -337,11 +366,15 @@ class RagService:
         )
         normalized_conversation = _validate_conversation(conversation)
         _validate_options(top_k, temperature, max_tokens)
-        sources = self.retrieve(
-            normalized_retrieval_query,
-            top_k=top_k,
-            filters=filters,
-        )
+        # API retrieval shares the writer lock. The immutable evidence snapshot
+        # can be passed to a slow answer provider outside that critical section.
+        with _read_window if _read_window is not None else nullcontext():
+            sources = self.retrieve(
+                normalized_retrieval_query,
+                _for_answer=True,
+                top_k=top_k,
+                filters=filters,
+            )
 
         if not sources:
             return RagAnswer(
@@ -352,7 +385,39 @@ class RagService:
                 finish_reason="no_context",
             )
 
+        if part_axes(normalized_question):
+            # A separate retrieval_query must not substitute another axis.
+            sources = rank_sources(normalized_question, sources)
+        elif self._config.read_access:
+            sources = supporting_hits(expand_aliases(normalized_question, self._config.search.term_aliases), sources)
+        else:
+            sources = signal_hits(normalized_question, sources)
+        if not sources or all(
+            (source.semantic_score if source.semantic_score is not None else source.score) <= 0
+            and not source.exact_score and not source.lexical_score
+            for source in sources
+        ):
+            return _hold(normalized_question, (), "insufficient_evidence")
+        issue = context_issue(sources)
+        if issue:
+            return _hold(normalized_question, (), issue)
         system_prompt = _system_prompt_for(self._source_type)
+        deployment = _deployment or {}
+        warnings = policy_warnings(normalized_question, sources,
+                                   deployment.get("software_build", ""), deployment.get("source_commit", ""))
+        if warnings:
+            return _hold(normalized_question, sources, warnings[0].lower())
+        if any(s.domain in DOMAINS for s in sources):
+            system_prompt += (
+                "\nWork는 협의 기록, Equipment는 설비 자료, Reference는 부품 자료, Code는 색인한 소스다."
+                " 제안과 적용 기준을 구분하고 장착 형번은 현행 설비 자료로 확인하라."
+                " 배포 근거가 없으면 색인한 코드가 현장 빌드와 같다고 단정하지 마라."
+            )
+        if deployment and any(s.domain == "code" for s in sources):
+            system_prompt += ("\n승인된 빌드 " + deployment["software_build"]
+                              + " / 커밋 " + deployment.get("source_commit", "미등록"))
+        if self._config.read_access:
+            system_prompt += "\n각 줄에 인용을 붙이고 원문의 수치·단위·비교 조건을 유지하세요."
         if normalized_conversation:
             system_prompt += CONVERSATION_SYSTEM_SUFFIX
         messages = (
@@ -363,22 +428,36 @@ class RagService:
             *normalized_conversation,
             ChatMessage("user", _build_user_message(normalized_question, sources)),
         )
+        if _checkpoint is not None:
+            _checkpoint()
         try:
+            if self._llm_client is None:
+                self._llm_client = create_llm_client(self._config.llm)
             response = self._llm_client.chat(
                 messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
-        except LlmError as exc:
-            raise RagError(str(exc)) from exc
+        except TokenBudgetExceeded:
+            return _hold(normalized_question, sources, "token_budget_exceeded")
+        except TokenCounterUnavailable:
+            return _hold(normalized_question, sources, "token_counter_unavailable")
+        except LlmError:
+            return _hold(normalized_question, sources, "llm_unavailable")
         except Exception as exc:
             raise RagError("Local LLM answer generation failed") from exc
+        issue = answer_issue(response.content, response.finish_reason, sources,
+                             strict=bool(self._config.read_access), question=normalized_question,
+                             build=deployment.get("software_build", ""), commit=deployment.get("source_commit", ""))
+        if issue:
+            return _hold(normalized_question, sources, issue)
         return _to_rag_answer(normalized_question, sources, response)
 
     def retrieve(
         self,
         query: str,
         *,
+        _for_answer: bool = False,
         top_k: int | None = None,
         filters: (
             CodeSearchFilters
@@ -388,6 +467,17 @@ class RagService:
         ) = None,
     ) -> tuple[RagSource, ...]:
         """Retrieve traceable evidence without calling the configured LLM."""
+        sources, _ = self.retrieve_with_status(
+            query, top_k=top_k, filters=filters, _for_answer=_for_answer, by_unit=False
+        )
+        return sources
+
+    def retrieve_with_status(
+        self, query: str, *, top_k: int | None = None,
+        filters: CodeSearchFilters | DocumentSearchFilters | UnifiedSearchFilters | None = None,
+        _for_answer: bool = False, by_unit: bool = True,
+    ) -> tuple[tuple[RagSource, ...], str | None]:
+        """Preserve a scoped hold reason without returning suppressed sources."""
 
         normalized_query = _validate_question(query)
         _validate_options(top_k, 0.1, None)
@@ -401,6 +491,8 @@ class RagService:
             else limit
         )
         provider_top_k = candidate_limit if use_extended_candidates else top_k
+        if not use_extended_candidates and self._source_type != "code" and preferences(normalized_query):
+            provider_top_k = limit * self._config.search.candidate_multiplier
         try:
             if self._source_type == "all":
                 sources = self._retrieve_all(
@@ -428,21 +520,21 @@ class RagService:
                 sources = self._persistent_hybrid_sources(
                     normalized_query,
                     sources,
-                    limit=limit,
                     candidate_limit=candidate_limit,
                     filters=filters,
                 )
+            elif _missing_signal(normalized_query, sources):
+                sources = ()
             elif use_extended_candidates:
                 sources = _rerank_sources(
                     normalized_query,
                     sources,
-                    limit=limit,
                     hybrid=self._config.search.mode == "hybrid",
+                    lexical_query=expand_aliases(normalized_query, self._config.search.term_aliases),
                     semantic_weight=self._config.search.semantic_weight,
                     lexical_weight=self._config.search.lexical_weight,
                     reranker=self._reranker,
                     reranker_weight=self._config.search.reranker_weight,
-                    mixed=self._source_type == "all",
                 )
         except (
             SearchError,
@@ -455,20 +547,42 @@ class RagService:
             raise
         except Exception as exc:
             raise RagError(f"Semantic {self._source_type} retrieval failed") from exc
-        return sources
+        return self._finish_retrieval(normalized_query, sources, filters, limit, by_unit, _for_answer)
+
+    def _finish_retrieval(self, normalized_query, sources, filters, limit, by_unit, _for_answer):
+        """Apply the same read, ranking and conflict checks to every candidate set."""
+        if self._config.read_access:
+            sources = tuple(
+                replace(s, file_path="", relative_path=s.file_name if s.source_type == "document" else s.relative_path)
+                for s in sources if in_scope(s, filters, self._source_type)
+            )
+            if not _for_answer and not part_axes(normalized_query):
+                relevant = supporting_hits(expand_aliases(normalized_query, self._config.search.term_aliases), sources)
+                if sources and not relevant:
+                    return (), "insufficient_evidence"
+                sources = relevant
+        explicit_edition = (isinstance(filters, DocumentSearchFilters) and filters.document_id
+                            and filters.revision and filters.is_latest is not True)
+        sources = rank_sources(normalized_query, sources, history=bool(explicit_edition))
+        selected = _select_sources(normalized_query, sources, limit, mixed=self._source_type == "all")
+        if self._config.read_access and not _for_answer:
+            issue = context_issue(selected, by_unit=by_unit)
+            if issue or (selected and not signal_hits(normalized_query, selected)):
+                return (), issue or "insufficient_evidence"
+        return selected, None
 
     def _persistent_hybrid_sources(
         self,
         query: str,
         semantic_sources: Sequence[RagSource],
         *,
-        limit: int,
         candidate_limit: int,
         filters: CodeSearchFilters | DocumentSearchFilters | UnifiedSearchFilters | None,
     ) -> tuple[RagSource, ...]:
         if self._lexical_store is None:
             raise RagError("SQLite FTS5 lexical search is not configured")
-        lexical_sources = self._search_lexical(query, candidate_limit, filters)
+        lexical_query = expand_aliases(query, self._config.search.term_aliases)
+        lexical_sources = self._search_lexical(lexical_query, candidate_limit, filters)
         exact_sources = self._search_exact(query, candidate_limit, filters)
         fused = _rrf_fuse(
             semantic_sources,
@@ -477,17 +591,17 @@ class RagService:
             semantic_weight=self._config.search.semantic_weight,
             lexical_weight=self._config.search.lexical_weight,
             rrf_k=self._config.search.rrf_k,
-            mixed=self._source_type == "all",
         )
+        if _missing_signal(query, fused):
+            return ()
         if self._reranker is not None and fused:
             fused = _rerank_fused(
                 query,
                 fused,
                 self._reranker,
                 self._config.search.reranker_weight,
-                mixed=self._source_type == "all",
             )
-        return fused[:limit]
+        return fused
 
     def _search_lexical(
         self,
@@ -530,7 +644,25 @@ class RagService:
                 limit,
                 filters=metadata_filters(effective, source_type=self._source_type),
             )
-        return tuple(_source_from_lexical(match) for match in matches)
+        sources = tuple(_source_from_lexical(match) for match in matches)
+        if (self._source_type == "code" or not part_axes(query)
+                or "reference" not in preferences(query)):
+            return sources
+
+        # A manual need not name the machine's local axis. Search once by the
+        # installed part number, retaining every caller and reader restriction.
+        scope = document_filter if self._source_type == "all" else effective
+        if scope.domain and scope.domain != "reference":
+            return sources
+        rows = axis_installation(query, sources)
+        if not rows:
+            return sources
+        manual_scope = replace(scope, domain="reference")
+        extra = self._lexical_store.search(
+            rows[0].model_number, limit, filters=metadata_filters(manual_scope, source_type="document"),
+        )
+        seen = {s.record_id for s in sources if s.source_type == "document"}
+        return sources + tuple(_source_from_lexical(m) for m in extra if m.id not in seen)
 
     def _search_exact(
         self,
@@ -564,7 +696,8 @@ class RagService:
                 if callable(method)
                 else []
             )
-        return tuple(self._to_source(match) for match in matches)
+        candidates = (self._to_source(match) for match in matches)
+        return tuple(source for source in candidates if exact_hit(terms, source.code))
 
     def _retrieve_all(
         self,
@@ -597,7 +730,8 @@ class RagService:
             top_k=limit,
             filters=unified_filters.document,
         )
-        return _merge_unified_sources(code_matches, document_matches, limit)
+        # Keep both collections through fusion, including tied semantic scores.
+        return _merge_unified_sources(code_matches, document_matches, 2 * limit)
 
     def _to_source(
         self, match: CodeSearchResult | DocumentSearchResult
@@ -761,6 +895,16 @@ def _source_from_lexical(match: LexicalSearchResult) -> RagSource:
             document_type=metadata.document_type,
             revision=metadata.revision,
             document_status=metadata.document_status,
+            equipment=metadata.equipment,
+            project=metadata.project,
+            document_id=metadata.family_id or metadata.document_id,
+            domain=metadata.domain,
+            manufacturer=metadata.manufacturer,
+            model_number=metadata.model_number,
+            author=metadata.author,
+            created_date=metadata.created_date,
+            unit=metadata.unit,
+            is_latest=metadata.is_latest,
             section=metadata.section,
             subsection=metadata.subsection,
             page=metadata.page,
@@ -780,6 +924,8 @@ def _source_from_lexical(match: LexicalSearchResult) -> RagSource:
             method_name=metadata.method_name,
             start_line=metadata.start_line,
             end_line=metadata.end_line,
+            equipment=metadata.equipment,
+            repository=metadata.repository,
             code=match.document,
         )
     raise RagError("Lexical index returned unsupported metadata")
@@ -793,13 +939,14 @@ def _rrf_fuse(
     semantic_weight: float,
     lexical_weight: float,
     rrf_k: int,
-    mixed: bool,
 ) -> tuple[RagSource, ...]:
-    by_id: dict[str, RagSource] = {}
-    scores: dict[str, float] = {}
-    semantic_scores: dict[str, float] = {}
-    exact_scores: dict[str, float] = {}
-    lexical_scores: dict[str, float] = {}
+    # Record IDs and retrieval ranks are collection-local. A document at rank
+    # one must not pay a penalty for every code hit preceding it in the list.
+    by_id: dict[tuple[str, str], RagSource] = {}
+    scores: dict[tuple[str, str], float] = {}
+    semantic_scores = {}
+    exact_scores = {}
+    lexical_scores = {}
     lists = (
         (semantic, semantic_weight, semantic_scores),
         (exact, 1.0, exact_scores),
@@ -808,40 +955,26 @@ def _rrf_fuse(
     for sources, weight, channel_scores in lists:
         if weight <= 0:
             continue
-        seen: set[str] = set()
-        for rank, source in enumerate(sources, 1):
-            if source.record_id in seen:
+        ranks = {"code": 0, "document": 0}
+        for source in sources:
+            key = (source.source_type, source.record_id)
+            if key in channel_scores:
                 continue
-            seen.add(source.record_id)
-            by_id.setdefault(source.record_id, source)
-            channel_scores[source.record_id] = source.score
-            scores[source.record_id] = scores.get(source.record_id, 0.0) + (
-                weight / (rrf_k + rank)
-            )
-    ordered = sorted(by_id.values(), key=lambda item: scores[item.record_id], reverse=True)
-    output: list[RagSource] = []
-    code_rank = 0
-    document_rank = 0
-    for rank, source in enumerate(ordered, 1):
-        if mixed and source.source_type == "document":
-            document_rank += 1
-            source_id = f"D{document_rank}"
-        elif mixed:
-            code_rank += 1
-            source_id = f"C{code_rank}"
-        else:
-            source_id = f"S{rank}"
-        output.append(
-            replace(
-                source,
-                source_id=source_id,
-                score=scores[source.record_id],
-                semantic_score=semantic_scores.get(source.record_id),
-                exact_score=exact_scores.get(source.record_id),
-                lexical_score=lexical_scores.get(source.record_id),
-            )
-        )
-    return tuple(output)
+            ranks[source.source_type] += 1
+            by_id.setdefault(key, source)
+            channel_scores[key] = source.score
+            scores[key] = scores.get(key, 0.0) + weight / (rrf_k + ranks[source.source_type])
+    ordered = sorted(by_id, key=scores.__getitem__, reverse=True)
+    return tuple(
+        replace(by_id[key], score=scores[key], semantic_score=semantic_scores.get(key),
+                exact_score=exact_scores.get(key), lexical_score=lexical_scores.get(key))
+        for key in ordered
+    )
+
+
+def _missing_signal(query: str, sources: Sequence[RagSource]) -> bool:
+    # Never spend a reranking batch on a missing bare alarm or I/O address.
+    return bool(ALARM.fullmatch(query) or io_tags(query)) and not signal_hits(query, sources)
 
 
 def _rerank_fused(
@@ -849,8 +982,6 @@ def _rerank_fused(
     sources: Sequence[RagSource],
     reranker: RerankerProvider,
     reranker_weight: float,
-    *,
-    mixed: bool,
 ) -> tuple[RagSource, ...]:
     raw = reranker.score(query, [_reranker_document(source) for source in sources])
     if len(raw) != len(sources):
@@ -862,62 +993,79 @@ def _rerank_fused(
         key=lambda item: (1.0 - reranker_weight) * item[1] + reranker_weight * item[2],
         reverse=True,
     )
-    output: list[RagSource] = []
-    code_rank = 0
-    document_rank = 0
-    for rank, (source, base_score, reranker_score) in enumerate(ranked, 1):
-        final_score = (1.0 - reranker_weight) * base_score + reranker_weight * reranker_score
-        if mixed and source.source_type == "document":
-            document_rank += 1
-            source_id = f"D{document_rank}"
-        elif mixed:
-            code_rank += 1
-            source_id = f"C{code_rank}"
-        else:
-            source_id = f"S{rank}"
-        output.append(
-            replace(
-                source,
-                source_id=source_id,
-                score=final_score,
-                reranker_score=reranker_score,
-            )
-        )
-    return tuple(output)
-
-
-def _exact_terms(query: str) -> tuple[str, ...]:
-    patterns = (
-        r"\b[A-Za-z]+[-.][A-Za-z0-9_.-]*\d[A-Za-z0-9_.-]*\b",
-        r"\b[A-Z][A-Z0-9_]*\d[A-Z0-9_]*\b",
-        r"\b(?:[A-Z][a-z0-9]+){2,}[A-Za-z0-9]*\b",
+    return tuple(
+        replace(source, score=(1.0 - reranker_weight) * base_score + reranker_weight * reranker_score,
+                reranker_score=reranker_score)
+        for source, base_score, reranker_score in ranked
     )
-    values: list[str] = []
-    for pattern in patterns:
-        for value in re.findall(pattern, query):
-            cleaned = value.strip(".,:;()[]{}")
-            if len(cleaned) >= 3 and cleaned not in values:
-                values.append(cleaned)
-    return tuple(values[:8])
+
+
+def _select_sources(
+    query: str, sources: Sequence[RagSource], limit: int, *, mixed: bool,
+) -> tuple[RagSource, ...]:
+    """Prefer the requested signals and reserve a slot for a supported second type."""
+    ranked = list(sources)
+    requested = signal_ids(query)
+    if requested:
+        # A longer code (E-0240) is never evidence for E-024. Keep generic
+        # context after actual hits only for the unrestricted search view.
+        coverage, extra, generic = [], [], []
+        remaining = requested.copy()
+        for source in ranked:
+            found = source_signals(source)
+            if remaining & found:
+                coverage.append(source)
+                remaining.difference_update(found)
+            elif requested & found:
+                extra.append(source)
+            elif not found:
+                generic.append(source)
+        ranked = coverage + extra + ([] if io_tags(query) else generic)
+    selected = ranked[:limit]
+    # Explicit document comparisons must retain both domains even with top_k=2.
+    planned = preferences(query)[:limit]
+    covered = len(planned) >= 2 and all(any(s.domain == d for s in selected) for d in planned)
+    if (mixed and not covered and limit >= 2 and len(selected) == limit
+            and len({s.source_type for s in selected}) == 1):
+        needed = requested.difference(*(source_signals(s) for s in selected[:-1])) if requested else set()
+        for candidate in ranked[limit:]:
+            if candidate.source_type == selected[0].source_type:
+                continue
+            if requested:
+                # Never lose the sole evidence for one of several requested alarms.
+                found = source_signals(candidate)
+                supported = bool(requested & found) and needed <= found
+            else:
+                supported = candidate.exact_score is not None or bool(candidate.lexical_score)
+            if supported:
+                selected[-1] = candidate
+                break
+    # Reassign labels only after all filters and selection, preserving citation order.
+    counts = {"C": 0, "D": 0, "S": 0}
+    result = []
+    for source in selected:
+        prefix = ("C" if source.source_type == "code" else "D") if mixed else "S"
+        counts[prefix] += 1
+        result.append(replace(source, source_id=f"{prefix}{counts[prefix]}"))
+    return tuple(result)
 
 
 def _rerank_sources(
     query: str,
     sources: Sequence[RagSource],
     *,
-    limit: int,
+    lexical_query: str,
     hybrid: bool,
     semantic_weight: float,
     lexical_weight: float,
     reranker: RerankerProvider | None,
     reranker_weight: float,
-    mixed: bool,
 ) -> tuple[RagSource, ...]:
     if not sources:
         return ()
     semantic_rank_scores = [1.0 / rank for rank in range(1, len(sources) + 1)]
     lexical_scores = (
-        [_lexical_score(query, source) for source in sources]
+        [_lexical_score(lexical_query, source) for source in sources]
         if hybrid
         else [0.0] * len(sources)
     )
@@ -957,35 +1105,16 @@ def _rerank_sources(
         zip(sources, final_scores, normalized_lexical, normalized_reranker),
         key=lambda item: item[1],
         reverse=True,
-    )[:limit]
-    output: list[RagSource] = []
-    code_rank = 0
-    document_rank = 0
-    for index, (source, final, lexical, reranked) in enumerate(ranked, start=1):
-        if mixed:
-            if source.source_type == "document":
-                document_rank += 1
-                source_id = f"D{document_rank}"
-            else:
-                code_rank += 1
-                source_id = f"C{code_rank}"
-        else:
-            source_id = f"S{index}"
-        output.append(
-            replace(
-                source,
-                source_id=source_id,
-                score=final,
-                semantic_score=source.score,
-                lexical_score=lexical if hybrid else None,
-                reranker_score=reranked,
-            )
-        )
-    return tuple(output)
+    )
+    return tuple(
+        replace(source, score=final, semantic_score=source.score,
+                lexical_score=lexical if hybrid else None, reranker_score=reranked)
+        for source, final, lexical, reranked in ranked
+    )
 
 
 def _lexical_score(query: str, source: RagSource) -> float:
-    query_tokens = set(_tokenize(query))
+    query_tokens = set(_tokenize(query)) | query_terms(query)
     if not query_tokens:
         return 0.0
     metadata = " ".join(
@@ -1001,8 +1130,8 @@ def _lexical_score(query: str, source: RagSource) -> float:
             source.cell_range,
         )
     )
-    metadata_tokens = set(_tokenize(metadata))
-    content_tokens = set(_tokenize(source.code))
+    metadata_tokens = set(_tokenize(metadata)) | words(metadata)
+    content_tokens = set(_tokenize(source.code)) | words(source.code)
     all_tokens = metadata_tokens | content_tokens
     matched = len(query_tokens & all_tokens) / len(query_tokens)
     metadata_match = len(query_tokens & metadata_tokens) / len(query_tokens)
@@ -1069,6 +1198,10 @@ def _format_context_source(source: RagSource) -> str:
                 f"===== SOURCE {source.source_id} BEGIN =====",
                 f"Score: {source.score:.6f}",
                 f"File: {source.file_name}",
+                f"Domain: {source.domain or 'unclassified'}",
+                f"Unit: {source.unit}",
+                f"Manufacturer / model: {source.manufacturer} {source.model_number}",
+                f"Author / date: {source.author} {source.created_date}",
                 f"Type: {source.document_type or 'Unknown'}",
                 f"Revision: {source.revision or 'Unknown'}",
                 f"Status: {source.document_status or 'Unknown'}",
@@ -1102,6 +1235,10 @@ def _format_context_source(source: RagSource) -> str:
             f"===== SOURCE {source.source_id} END =====",
         )
     )
+
+
+def _hold(question: str, sources: tuple[RagSource, ...], reason: str) -> RagAnswer:
+    return RagAnswer(question, HOLDS[reason], sources, "", reason)
 
 
 def _to_rag_answer(

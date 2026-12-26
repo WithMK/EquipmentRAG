@@ -2,6 +2,8 @@
 
 이 문서는 외부 개발용 GitHub Repository를 Windows 폐쇄망으로 반입하고, Python Package와 로컬 모델만으로 EquipmentRAG를 실행하는 절차를 설명합니다. 실제 설비 Source, 사내 문서, ChromaDB와 운영 로그는 외부망에 두지 않습니다.
 
+rc.5의 분할 자산 검증, 신규 가상환경 설치와 발행 세대 복원은 [R4 운영 절차](OPERATIONS_R4.md)를 따릅니다.
+
 ## 1. 반입 원칙
 
 외부망과 폐쇄망의 자산을 다음처럼 분리합니다.
@@ -13,6 +15,8 @@ GitHub (Framework와 합성 테스트만)
   ├─ repository/EquipmentRAG-main.bundle
   ├─ wheels/*.whl
   ├─ models/embedding/bge-m3/*
+  ├─ models/KURE-Reranker-base/*
+  ├─ models/KURE-Reranker-nano/* (선택)
   ├─ models/llm/*.gguf
   ├─ installers/Python 및 LLM Runtime 설치 파일
   └─ SHA256SUMS.txt
@@ -150,6 +154,8 @@ Internet 연결이 필요하지 않습니다. 운영 및 보안 내용은 `docs/
 ## 5. 모델과 Runtime 준비
 
 ### 5.1 Embedding 모델
+
+신규 설정은 [KURE-Reranker-base](PHASE72_KURE.md)를 사용합니다. 선택한 모델의 전체 폴더와 새 requirements에 맞춘 wheel을 함께 준비합니다.
 
 BGE-M3 Sentence Transformers 디렉터리 전체를 다음 예시 위치에 복사합니다.
 

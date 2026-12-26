@@ -47,8 +47,11 @@ visual:
 
 embedding:
   model_path: ./models/bge-m3
-  batch_size: 16
-  device: null
+  batch_size: 4
+  device: cuda:0
+  precision: float16
+  vram_limit_mib: 6144
+  cpu_fallback: true
   normalize_embeddings: true
 
 chromadb:
@@ -65,9 +68,14 @@ search:
   lexical_backend: sqlite_fts5
   lexical_path: ./data/lexical/equipment_fts.db
   rrf_k: 60
-  reranker_model_path: null
+  # Optional site vocabulary, e.g. {VAC: [진공, vacuum], 원점: [home]}
+  term_aliases: {}
+  # base (batch 2), nano (batch 8), or "off". Restart after changes.
+  reranker: base
+  reranker_precision: bfloat16
+  reranker_cpu_fallback: true
   reranker_weight: 0.5
-  reranker_device: null
+  reranker_device: cuda:0
 
 llm:
   provider: llama_cpp

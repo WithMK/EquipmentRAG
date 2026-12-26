@@ -6,7 +6,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Protocol
 
+from app.index_guard import check_read
 from app.config import AppConfig, ChromaConfig
+from app.knowledge import DOMAINS
 from app.embedding.embedding_service import EmbeddingError, LocalEmbeddingService
 from app.models.document_models import DocumentChunkMetadata
 from app.vectorstore.chroma_store import (
@@ -49,8 +51,13 @@ class DocumentSearchFilters:
     is_latest: bool | None = True
     document_id: str | None = None
     file_extension: str | None = None
+    domain: str | None = None
+    model_number: str | None = None
+    manufacturer: str | None = None
 
     def __post_init__(self) -> None:
+        if self.domain is not None and self.domain not in DOMAINS:
+            raise DocumentRetrievalError("Invalid document domain")
         for field_name in (
             "project",
             "equipment",
@@ -60,6 +67,8 @@ class DocumentSearchFilters:
             "document_status",
             "document_id",
             "file_extension",
+            "model_number",
+            "manufacturer",
         ):
             value = getattr(self, field_name)
             if value is not None and (
@@ -76,7 +85,10 @@ class DocumentSearchFilters:
         for field_name in self.__dataclass_fields__:
             value = getattr(self, field_name)
             if value is not None:
-                values.append({field_name: value})
+                if field_name == "document_id":
+                    values.append({"$or": [{"document_id": value}, {"family_id": value}]})
+                else:
+                    values.append({field_name: value})
         if not values:
             return None
         if len(values) == 1:
@@ -121,7 +133,7 @@ class DocumentRetriever:
             raise DocumentRetrievalError("Document configuration is missing")
         self._config = config
         self._document = config.document
-        self._embedding = embedding or LocalEmbeddingService(config.embedding)
+        self._embedding = embedding or LocalEmbeddingService.shared(config.embedding)
         self._vector_store = vector_store
 
     def retrieve(
@@ -161,6 +173,7 @@ class DocumentRetriever:
         top_k: int | None = None,
         filters: DocumentSearchFilters | None = None,
     ) -> list[DocumentSearchResult]:
+        check_read(self._config, "document", DocumentRetrievalError)
         if not isinstance(query, str) or not query.strip():
             raise DocumentRetrievalError("query must be a non-empty string")
         limit = self._config.search.top_k if top_k is None else top_k
@@ -193,6 +206,7 @@ class DocumentRetriever:
         top_k: int,
         filters: DocumentSearchFilters | None = None,
     ) -> list[DocumentSearchResult]:
+        check_read(self._config, "document", DocumentRetrievalError)
         if not isinstance(query, str) or not query.strip():
             raise DocumentRetrievalError("query must be a non-empty string")
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:

@@ -36,8 +36,12 @@ form.addEventListener("submit", async (event) => {
     byId("query").focus();
     return;
   }
-  if (state.controller) state.controller.abort();
-  state.controller = new AbortController();
+  if (state.controller) return;
+  const controller = new AbortController();
+  controller.id = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, "0")).join("");
+  controller.key = byId("reader-key").value;
+  state.controller = controller;
   const requestMode = state.mode;
   setLoading(true);
   resetResult();
@@ -55,18 +59,64 @@ form.addEventListener("submit", async (event) => {
   try {
     const response = await fetch(requestMode === "answer" ? "/v1/answer" : "/v1/retrieve", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Request-ID": controller.id,
+        ...(controller.key ? {Authorization: "Bearer " + controller.key} : {}),
+      },
+      redirect: "error",
       body: JSON.stringify(payload),
-      signal: state.controller.signal,
+      signal: controller.signal,
     });
     const data = await response.json();
+    if (controller.signal.aborted) return;
+    if (response.status === 429) throw new Error("요청이 많습니다. 잠시 후 다시 시도하세요.");
+    if (response.status === 401) throw new Error("읽기 전용 키를 확인하세요.");
+    if (response.status === 403) throw new Error("승인된 설비와 자료 범위를 확인하세요.");
     if (!response.ok) throw new Error(data.error || `요청 실패 (${response.status})`);
     renderResult(data, requestMode);
   } catch (error) {
-    if (error.name !== "AbortError") showError(error.message || "요청을 처리할 수 없습니다.");
+    if (!controller.signal.aborted && error.name !== "AbortError") showError(error.message || "요청을 처리할 수 없습니다.");
   } finally {
-    setLoading(false);
+    if (state.controller === controller) {
+      state.controller = null;
+      setLoading(false);
+    }
   }
+});
+
+function cancelRequest() {
+  const controller = state.controller;
+  if (!controller) return;
+  state.controller = null;
+  controller.abort();
+  setLoading(false);
+  fetch("/v1/cancel", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(controller.key ? {Authorization: "Bearer " + controller.key} : {}),
+    },
+    redirect: "error",
+    body: JSON.stringify({request_id: controller.id}),
+  }).catch(() => {});
+}
+
+byId("cancel-button").addEventListener("click", () => {
+  cancelRequest();
+  resetResult();
+  notice.querySelector("strong").textContent = "요청 취소";
+  notice.querySelector("p").textContent = "결과 표시를 중단했습니다. 이미 시작된 모델 연산은 끝날 때까지 계속될 수 있습니다.";
+  resultSummary.textContent = "새 질문을 입력할 수 있습니다.";
+});
+
+byId("reader-key").addEventListener("input", () => {
+  cancelRequest();
+  resetResult();
+  sourcesList.replaceChildren();
+  answerText.textContent = modelLabel.textContent = resultSummary.textContent = "";
+  notice.hidden = true;
+  emptyState.hidden = false;
 });
 
 copyButton.addEventListener("click", async () => {
@@ -86,6 +136,7 @@ async function checkHealth() {
     const response = await fetch("/health", { cache: "no-store" });
     const data = await response.json();
     if (!response.ok) throw new Error("health check failed");
+    byId("reader-field").hidden = !data.read_auth;
     dot.classList.add("ready");
     byId("health-label").textContent = "로컬 연결 정상";
     byId("equipment-label").textContent = data.equipment || "EquipmentRAG";
@@ -107,6 +158,8 @@ function buildFilters(sourceType) {
   }
   if (sourceType === "document" || sourceType === "all") {
     const documentFilter = compact({
+      domain: byId("document-domain").value,
+      model_number: byId("model-number").value,
       unit: byId("unit").value,
       document_type: byId("document-type").value,
       revision: byId("revision").value,
@@ -125,6 +178,19 @@ function renderResult(data, requestMode) {
   emptyState.hidden = true;
   notice.hidden = true;
   resultSummary.textContent = `${sources.length}개의 근거를 찾았습니다.`;
+  if (data.scope) resultSummary.textContent += " · " + data.scope.equipment + " · " + data.scope.software_build;
+  const warnings = data.policy?.warnings || [];
+  if (warnings.length) {
+    const messages = {
+      DEPLOYMENT_UNCONFIRMED: "현장 배포 빌드와 소스 커밋의 대응 관계를 확인하세요.",
+      COMMIT_UNCONFIRMED: "요청한 커밋을 확인할 수 없습니다.",
+      INSTALLED_MODEL_UNCONFIRMED: "현행 설비 자료에서 장착 형번을 확인하세요.",
+      MATCHING_REFERENCE_MISSING: "장착 형번과 일치하는 부품 자료가 필요합니다.",
+    };
+    notice.hidden = false;
+    notice.querySelector("strong").textContent = "추가 확인 필요";
+    notice.querySelector("p").textContent = warnings.map(key => messages[key] || key).join(" ");
+  }
   if (requestMode === "answer") {
     state.lastAnswer = data.answer || "";
     answerText.textContent = state.lastAnswer;
@@ -159,7 +225,15 @@ function renderSources(sources) {
 
 function sourceMetadata(source) {
   const values = [];
+  if (source.domain) values.push(source.domain);
+  if (source.author) values.push(source.author);
+  if (source.created_date) values.push(source.created_date);
+  if (source.manufacturer) values.push(source.manufacturer);
+  if (source.model_number) values.push(source.model_number);
+  if (source.document_status) values.push(source.document_status);
   if (source.source_type) values.push(source.source_type === "document" ? "문서" : "코드");
+  if (source.equipment) values.push(source.equipment);
+  if (source.project || source.repository) values.push(source.project || source.repository);
   if (source.class_name) values.push(`Class · ${source.class_name}`);
   if (source.method_name) values.push(`Method · ${source.method_name}`);
   if (source.start_line) values.push(`Line · ${source.start_line}-${source.end_line}`);
@@ -197,6 +271,7 @@ function showError(message) {
 
 function setLoading(loading) {
   submitButton.disabled = loading;
+  byId("cancel-button").hidden = !loading;
   submitLabel.textContent = loading
     ? "처리 중..."
     : state.mode === "answer"

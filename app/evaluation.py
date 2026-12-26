@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 from app.api import ApiRequestError, build_json_filters
 from app.config import AppConfig
@@ -31,6 +33,8 @@ _MATCH_FIELDS = {
     "slide",
     "sheet",
     "cell_range",
+    "unit", "document_id", "domain", "manufacturer", "model_number",
+    "equipment", "project", "repository", "author", "created_date", "contains",
 }
 _PATH_FIELDS = {"relative_path"}
 
@@ -76,6 +80,7 @@ class EvaluationCaseResult:
     first_relevant_rank: int | None
     matched_expected: tuple[int, ...]
     retrieved_sources: tuple[dict[str, object], ...]
+    requires_both: bool = False
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -91,12 +96,91 @@ class EvaluationReport:
     recall_at_k: float
     mrr: float
     cases: tuple[EvaluationCaseResult, ...]
+    dataset_sha256: str = ""
+
+    @property
+    def complete_rate(self) -> float:
+        return sum(c.matched_count == c.expected_count for c in self.cases) / self.case_count
+
+    @property
+    def mixed_case_count(self) -> int:
+        return sum(c.requires_both for c in self.cases)
+
+    @property
+    def mixed_complete_rate(self) -> float | None:
+        mixed = [c for c in self.cases if c.requires_both]
+        if not mixed:
+            return None
+        return sum(c.matched_count == c.expected_count for c in mixed) / len(mixed)
+
+    def _source_summary(self) -> dict[str, dict[str, float | int]]:
+        groups = {}
+        for kind in ("code", "document", "all"):
+            cases = [case for case in self.cases if case.source_type == kind]
+            if cases:
+                groups[kind] = {
+                    "case_count": len(cases),
+                    "hit_rate": sum(case.hit for case in cases) / len(cases),
+                    "complete_rate": sum(
+                        case.matched_count == case.expected_count for case in cases
+                    ) / len(cases),
+                }
+        return groups
+
+    def summary(self) -> dict[str, object]:
+        """Omit queries, file paths and retrieved metadata from the compact report."""
+        return {
+            "dataset_sha256": self.dataset_sha256,
+            "case_count": self.case_count,
+            "expected_count": self.expected_count,
+            "matched_count": self.matched_count,
+            "hit_rate": self.hit_rate,
+            "recall_at_k": self.recall_at_k,
+            "mrr": self.mrr,
+            "complete_rate": self.complete_rate,
+            "mixed_case_count": self.mixed_case_count,
+            "mixed_complete_rate": self.mixed_complete_rate,
+            "by_source_type": self._source_summary(),
+            "top_k_values": sorted({case.top_k for case in self.cases}),
+            "missed_ids": [c.case_id for c in self.cases if not c.hit],
+            "partial_ids": [
+                c.case_id for c in self.cases if c.hit and c.matched_count < c.expected_count
+            ],
+        }
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        return {**asdict(self), **self.summary()}
+
+
+def dataset_digest(cases: Sequence[EvaluationCase]) -> str:
+    data = json.dumps([asdict(case) for case in cases], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def search_settings(config: AppConfig) -> dict[str, object]:
+    settings = asdict(config.search)
+    settings.pop("lexical_path")
+    aliases = settings.pop("term_aliases")
+    settings["term_alias_count"] = len(aliases)
+    settings["term_alias_sha256"] = hashlib.sha256(json.dumps(aliases).encode()).hexdigest()
+    enabled = settings.pop("reranker_model_path") is not None and settings["reranker_weight"] > 0
+    settings["reranker_enabled"] = enabled
+    if not enabled:
+        settings["reranker"] = "off"
+    elif settings["reranker"] == "off":
+        settings["reranker"] = "custom"
+    return settings
 
 
 def load_evaluation_dataset(path: Path) -> tuple[EvaluationCase, ...]:
+    return read_cases(path, _parse_case)
+
+
+CaseT = TypeVar("CaseT", bound=EvaluationCase)
+
+
+def read_cases(path: Path, parse: Callable[[object, int], CaseT]) -> tuple[CaseT, ...]:
+    """Share the input size, encoding and unique ID checks with context evaluation."""
     source = path.expanduser().resolve(strict=False)
     try:
         stat = source.stat()
@@ -111,7 +195,7 @@ def load_evaluation_dataset(path: Path) -> tuple[EvaluationCase, ...]:
     except (OSError, UnicodeError) as exc:
         raise EvaluationError(f"Unable to read evaluation dataset: {source}") from exc
 
-    cases: list[EvaluationCase] = []
+    cases: list[CaseT] = []
     identifiers: set[str] = set()
     for line_number, raw_line in enumerate(lines, 1):
         if not raw_line.strip():
@@ -122,7 +206,7 @@ def load_evaluation_dataset(path: Path) -> tuple[EvaluationCase, ...]:
             raise EvaluationError(
                 f"Invalid JSON on evaluation line {line_number}"
             ) from exc
-        case = _parse_case(value, line_number)
+        case = parse(value, line_number)
         if case.case_id in identifiers:
             raise EvaluationError(f"Duplicate evaluation id: {case.case_id}")
         identifiers.add(case.case_id)
@@ -190,6 +274,7 @@ def evaluate_retrieval(
         recall_at_k=matched_count / expected_count,
         mrr=sum(result.reciprocal_rank for result in results) / case_count,
         cases=tuple(results),
+        dataset_sha256=dataset_digest(cases),
     )
 
 
@@ -200,10 +285,13 @@ def format_evaluation_report(report: EvaluationReport) -> str:
         f"Hit@K: {report.hit_rate:.4f}",
         f"Recall@K: {report.recall_at_k:.4f}",
         f"MRR: {report.mrr:.4f}",
+        f"Complete@K: {report.complete_rate:.4f}",
         f"Expected sources matched: {report.matched_count}/{report.expected_count}",
         "",
         "Per-case results:",
     ]
+    if report.mixed_case_count:
+        lines.insert(6, f"Mixed Complete@K: {report.mixed_complete_rate:.4f} ({report.mixed_case_count} cases)")
     for result in report.cases:
         rank = result.first_relevant_rank if result.first_relevant_rank is not None else "-"
         lines.append(
@@ -213,7 +301,7 @@ def format_evaluation_report(report: EvaluationReport) -> str:
     return "\n".join(lines)
 
 
-def _parse_case(value: object, line_number: int) -> EvaluationCase:
+def _parse_case(value: object, line_number: int, *, allow_empty=False) -> EvaluationCase:
     if not isinstance(value, Mapping):
         raise EvaluationError(f"Evaluation line {line_number} must be a JSON object")
     allowed = {"id", "query", "source_type", "top_k", "filters", "expected"}
@@ -249,7 +337,7 @@ def _parse_case(value: object, line_number: int) -> EvaluationCase:
             f"filters on evaluation line {line_number} must be an object"
         )
     raw_expected = value.get("expected")
-    if not isinstance(raw_expected, list) or not raw_expected:
+    if not isinstance(raw_expected, list) or (not raw_expected and not allow_empty):
         raise EvaluationError(
             f"expected on evaluation line {line_number} must be a non-empty array"
         )
@@ -289,6 +377,8 @@ def _parse_expected(
             raise EvaluationError(
                 f"expected {field_name} on line {line_number} must be non-empty"
             )
+        if field_name == "domain" and field_value not in {"work", "equipment", "reference", "code"}:
+            raise EvaluationError(f"Invalid expected domain on line {line_number}")
         result[field_name] = field_value
     return result
 
@@ -326,6 +416,9 @@ def _score_case(
         source_type=case.source_type,
         top_k=top_k,
         expected_count=len(case.expected),
+        requires_both={"code", "document"}.issubset(
+            expected.get("source_type") for expected in case.expected
+        ),
         matched_count=len(matched),
         hit=bool(matched),
         recall=len(matched) / len(case.expected),
@@ -338,8 +431,29 @@ def _score_case(
     )
 
 
+def contains_text(text: str, phrase: str) -> bool:
+    """Literal evidence check with whitespace folding and whole ASCII identifiers/numbers."""
+    value = " ".join(phrase.casefold().split())
+    if not value:
+        return False
+    left = r"(?<![a-z0-9_])" if value[0].isascii() and value[0].isalnum() else ""
+    right = r"(?![a-z0-9_])" if value[-1].isascii() and value[-1].isalnum() else ""
+    if value[0].isdigit():
+        left += r"(?<![0-9][.,])(?<![-+])"
+    if value[-1].isdigit():
+        right += r"(?![.,][0-9])"
+    if re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)+", value):
+        left += r"(?<!-)"
+        right += r"(?!-[a-z0-9])"
+    return bool(re.search(left + re.escape(value) + right, " ".join(text.casefold().split())))
+
+
 def _matches(source: RagSource, expected: Mapping[str, str | int]) -> bool:
     for field_name, expected_value in expected.items():
+        if field_name == "contains":
+            if not contains_text(source.code, expected_value):
+                return False
+            continue
         actual = getattr(source, field_name)
         if isinstance(expected_value, str):
             actual_value = str(actual).strip()

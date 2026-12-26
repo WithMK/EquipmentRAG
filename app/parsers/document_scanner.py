@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 
 from app.config import DocumentConfig
+from app.knowledge import document_metadata, folder_domain
 from app.models.document_models import DocumentSourceFile
 
 
@@ -21,10 +22,15 @@ class DocumentScanError(RuntimeError):
 
 
 class DocumentScanner:
-    def __init__(self, config: DocumentConfig) -> None:
+    def __init__(self, config: DocumentConfig, *, strict: bool = False) -> None:
+        self._strict = strict
         self._config = config
         self._extensions = {value.casefold() for value in config.extensions}
         self._excluded = {value.casefold() for value in config.exclude_directories}
+
+    @staticmethod
+    def _walk_error(error: OSError) -> None:
+        raise DocumentScanError(f"Unable to scan directory: {error.filename}") from error
 
     def scan(self) -> list[DocumentSourceFile]:
         discovered: list[DocumentSourceFile] = []
@@ -41,7 +47,9 @@ class DocumentScanner:
         self, root: Path, multiple_roots: bool
     ) -> list[DocumentSourceFile]:
         values: list[DocumentSourceFile] = []
-        for current_root, directories, file_names in os.walk(root, topdown=True):
+        for current_root, directories, file_names in os.walk(
+            root, topdown=True, onerror=self._walk_error if self._strict else None
+        ):
             current_path = Path(current_root)
             directories[:] = sorted(
                 (
@@ -49,6 +57,7 @@ class DocumentScanner:
                     for name in directories
                     if name.casefold() not in self._excluded
                     and not (current_path / name).is_symlink()
+                    and not (current_path / name).is_junction()
                 ),
                 key=str.casefold,
             )
@@ -57,13 +66,14 @@ class DocumentScanner:
                 if path.is_symlink() or path.suffix.casefold() not in self._extensions:
                     continue
                 relative = path.relative_to(root).as_posix()
+                domain = folder_domain(root.name, relative)
                 if multiple_roots:
                     relative = f"{root.name}/{relative}"
-                values.append(self._read_source(path, relative, root.name))
+                values.append(self._read_source(path, relative, root.name, domain))
         return values
 
     def _read_source(
-        self, path: Path, relative_path: str, root_name: str
+        self, path: Path, relative_path: str, root_name: str, domain: str = ""
     ) -> DocumentSourceFile:
         try:
             raw = path.read_bytes()
@@ -73,7 +83,7 @@ class DocumentScanner:
             ).isoformat()
         except OSError as exc:
             raise DocumentScanError(f"Unable to read document: {path}") from exc
-        metadata = self._load_sidecar(path)
+        metadata = document_metadata(domain, relative_path, raw, self._load_sidecar(path))
         metadata_bytes = json.dumps(
             metadata,
             ensure_ascii=False,
@@ -99,6 +109,8 @@ class DocumentScanner:
         sidecar = next((value for value in candidates if value.is_file()), None)
         if sidecar is None:
             return {}
+        if sidecar.is_symlink():
+            raise DocumentScanError("Linked metadata sidecars are not supported")
         try:
             payload = yaml.safe_load(sidecar.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, yaml.YAMLError) as exc:

@@ -96,11 +96,16 @@ class ChromaStoreTests(unittest.TestCase):
             indexer._get_vector_store()
 
     def test_maintenance_open_never_creates_missing_collection(self):
-        store = PersistentChromaStore(self.config, None)
+        store = PersistentChromaStore(ChromaConfig(self.config.path, "missing"), None)
         self.stores.append(store)
+        with self.assertRaisesRegex(VectorStoreError, "storage is missing"):
+            store.delete_by_ids(['owned'])
+        self.assertFalse(self.config.path.exists())
+        original = self._store()
+        original.open()
         with self.assertRaises(VectorStoreError):
             store.delete_by_ids(['owned'])
-        self.assertEqual(store._client.list_collections(), [])
+        self.assertEqual([c.name for c in original._client.list_collections()], [self.config.collection_name])
 
     def test_maintenance_handle_rejects_embedding_operations_even_after_open(self):
         self._store().open()

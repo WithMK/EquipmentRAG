@@ -157,7 +157,7 @@ class UnifiedCliTests(unittest.TestCase):
         output = format_status(status)
 
         self.assertTrue(status["code_source"]["exists"])
-        self.assertEqual(status["version"], "0.3.0-rc.4")
+        self.assertEqual(status["version"], "0.3.0-rc.5")
         self.assertFalse(status["documents"]["enabled"])
         self.assertIsNone(status["documents"]["index"])
         self.assertIn("Document index: disabled", output)
@@ -183,6 +183,24 @@ class UnifiedCliTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(len(FakeIndexer.embeddings), 2)
         self.assertIs(FakeIndexer.embeddings[0], FakeIndexer.embeddings[1])
+
+    def test_evaluate_summary_with_mode_override_and_completion_gate(self) -> None:
+        args = build_parser().parse_args([
+            "evaluate", "--dataset", "private.jsonl", "--search-mode", "hybrid",
+            "--summary-only", "--min-complete-rate", "0.9",
+        ])
+        report = EvaluationReport("private.jsonl", 1, 2, 1, 1.0, 0.5, 1.0, ())
+        with (
+            patch("app.cli.load_config", return_value=_config(self.root)),
+            patch("app.cli.evaluate_retrieval", return_value=report) as run,
+            patch("builtins.print") as printed,
+        ):
+            self.assertEqual(_run_evaluate(args), 1)
+        self.assertEqual(run.call_args.args[0].search.mode, "hybrid")
+        output = printed.call_args_list[0].args[0]
+        self.assertIn('"complete_rate"', output)
+        self.assertNotIn("private.jsonl", output)
+        self.assertNotIn('"cases"', output)
 
     def test_evaluate_writes_json_and_returns_failure_for_missed_threshold(self) -> None:
         config = _config(self.root)

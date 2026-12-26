@@ -322,8 +322,10 @@ class RagServiceTests(unittest.TestCase):
             search=self.search,
             llm_client=FakeLlm(error=LlmError("local model unavailable")),
         )
-        with self.assertRaisesRegex(RagError, "local model unavailable"):
-            llm_failure.ask("question")
+        held = llm_failure.ask("question")
+        self.assertEqual(held.finish_reason, "llm_unavailable")
+        self.assertEqual(len(held.sources), 2)
+        self.assertNotIn("local model unavailable", held.answer)
 
     def test_rejects_invalid_question_and_generation_options(self) -> None:
         with self.assertRaisesRegex(RagError, "question"):
@@ -704,6 +706,20 @@ class RagServiceTests(unittest.TestCase):
             lexical.calls[0][2],
             {"equipment": "press-line-01", "source_type": "code"},
         )
+
+    def test_standalone_unknown_alarm_skips_reranker_before_scoring_near_misses(self):
+        for backend in ("candidate", "sqlite_fts5"):
+            with self.subTest(backend=backend):
+                cfg = replace(_config(self.root), search=SearchConfig(
+                    top_k=2, mode="hybrid", lexical_backend=backend))
+                search = FakeExactSearch([_result(1, "Vacuum", "E-731")], [])
+                ranker = FakeReranker([1.0])
+                service = RagService(cfg, search=search, reranker=ranker,
+                                     lexical_store=FakeLexicalStore([]), llm_client=self.llm)
+                self.assertEqual(service.retrieve("E-7310"), ())
+                self.assertEqual(ranker.calls, [])
+                self.assertTrue(service.retrieve("E731"))
+                self.assertEqual(len(ranker.calls), 1)
 
     def test_optional_reranker_reorders_expanded_candidates(self) -> None:
         config = replace(

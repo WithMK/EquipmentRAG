@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import threading
-from dataclasses import asdict, dataclass
+import weakref
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from app.config import EmbeddingConfig, load_config
+from app.model_runtime import LocalModelRuntime
 
 
 class EmbeddingError(RuntimeError):
@@ -24,7 +26,11 @@ class EmbeddingModelInfo:
     normalize_embeddings: bool
 
 
-class LocalEmbeddingService:
+_registry_lock = threading.Lock()
+_services = weakref.WeakValueDictionary()
+
+
+class LocalEmbeddingService(LocalModelRuntime):
     """Load one local Sentence Transformers model and reuse it for encoding.
 
     The service rejects non-existent model directories before importing the ML
@@ -33,15 +39,24 @@ class LocalEmbeddingService:
     calls reuse a single in-memory model instance.
     """
 
-    def __init__(self, config: EmbeddingConfig) -> None:
-        self._config = config
-        self._model: Any | None = None
-        self._dimension: int | None = None
-        self._load_lock = threading.Lock()
+    @classmethod
+    def shared(cls, config: EmbeddingConfig) -> LocalEmbeddingService:
+        """One lazy service per execution profile in this process, without pinning retired models."""
+        key = replace(config, model_path=config.model_path.resolve())
+        with _registry_lock:
+            service = _services.get(key)
+            if service is None:
+                service = cls(key)
+                _services[key] = service
+            return service
 
-    @property
-    def is_loaded(self) -> bool:
-        return self._model is not None
+    def __init__(self, config: EmbeddingConfig) -> None:
+        super().__init__(role="embedding", error=EmbeddingError, device=config.device,
+                         precision=config.precision, batch_size=config.batch_size,
+                         vram_limit_mib=config.vram_limit_mib, cpu_fallback=config.cpu_fallback)
+        self._config = config
+        self._model_path = config.model_path
+        self._dimension: int | None = None
 
     @property
     def dimension(self) -> int:
@@ -55,47 +70,26 @@ class LocalEmbeddingService:
         return EmbeddingModelInfo(
             model_path=str(self._config.model_path),
             dimension=self.dimension,
-            device=self._config.device,
+            device=self._device,
             normalize_embeddings=self._config.normalize_embeddings,
         )
 
-    def load(self) -> None:
-        """Load the configured local model exactly once."""
-
-        if self._model is not None:
-            return
-
-        with self._load_lock:
-            if self._model is not None:
-                return
-
-            model_path = self._config.model_path.resolve(strict=False)
-            if not model_path.is_dir():
-                raise EmbeddingError(
-                    f"Local embedding model directory not found: {model_path}"
-                )
-
-            try:
-                from sentence_transformers import SentenceTransformer
-            except ImportError as exc:
-                raise EmbeddingError(
-                    "sentence-transformers is not installed; install requirements.txt"
-                ) from exc
-
-            load_options: dict[str, Any] = {"local_files_only": True}
-            if self._config.device is not None:
-                load_options["device"] = self._config.device
-
-            try:
-                model = SentenceTransformer(str(model_path), **load_options)
-                dimension = self._read_dimension(model)
-            except Exception as exc:
-                raise EmbeddingError(
-                    f"Unable to load local embedding model: {model_path}"
-                ) from exc
-
-            self._model = model
-            self._dimension = dimension
+    def _load_model(self, path: Path):
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ImportError as exc:
+            raise EmbeddingError("sentence-transformers is not installed; install requirements.txt") from exc
+        options: dict[str, Any] = {"local_files_only": True}
+        if self._device is not None:
+            options["device"] = self._device
+        if self._gpu is not None and self._config.precision == "float16":
+            options["model_kwargs"] = {"dtype": self._torch.float16}
+        model = SentenceTransformer(str(path), **options)
+        dimension = self._read_dimension(model)
+        if self._dimension is not None and self._dimension != dimension:
+            raise EmbeddingError("Embedding dimension changed during fallback")
+        self._dimension = dimension
+        return model
 
     def embed_texts(self, texts: Sequence[str]) -> list[list[float]]:
         """Embed generic text with the model's standard encoding method."""
@@ -115,27 +109,22 @@ class LocalEmbeddingService:
 
     def _embed(self, texts: Sequence[str], preferred_method: str) -> list[list[float]]:
         validated = self._validate_texts(texts)
-        self.load()
-        if self._model is None:  # pragma: no cover - defensive invariant
-            raise EmbeddingError("Embedding model is unavailable")
+        return self._infer(len(validated), self._encode, "Embedding generation failed",
+                           "cuda_encode_oom", validated, preferred_method)
 
+    def _encode(self, validated, preferred_method):
         encoder: Callable[..., Any] | None = getattr(self._model, preferred_method, None)
         if not callable(encoder):
             encoder = getattr(self._model, "encode", None)
         if not callable(encoder):
             raise EmbeddingError("Embedding model does not provide an encode method")
-
-        try:
-            result = encoder(
-                validated,
-                batch_size=self._config.batch_size,
-                show_progress_bar=False,
-                convert_to_numpy=True,
-                normalize_embeddings=self._config.normalize_embeddings,
-            )
-        except Exception as exc:
-            raise EmbeddingError("Embedding generation failed") from exc
-
+        result = encoder(
+            validated,
+            batch_size=self._batch_size,
+            show_progress_bar=False,
+            convert_to_numpy=True,
+            normalize_embeddings=self._config.normalize_embeddings,
+        )
         return self._to_float_rows(result, expected_rows=len(validated))
 
     @staticmethod
@@ -203,6 +192,7 @@ def main() -> int:
         json.dumps(
             {
                 "model": asdict(service.info),
+                "resources": service.resource_status(),
                 "task": args.task,
                 "vector_length": len(vector),
                 "vector_preview": vector[:8],

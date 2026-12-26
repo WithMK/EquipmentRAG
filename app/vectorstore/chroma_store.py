@@ -188,8 +188,11 @@ class PersistentChromaStore:
                     "ChromaDB is not installed; install requirements.txt first"
                 ) from exc
 
+            if self._maintenance_only and not (self._config.path / "chroma.sqlite3").is_file():
+                raise VectorStoreError("Existing ChromaDB storage is missing")
             try:
-                self._config.path.mkdir(parents=True, exist_ok=True)
+                if not self._maintenance_only:
+                    self._config.path.mkdir(parents=True, exist_ok=True)
                 client = chromadb.PersistentClient(
                     path=str(self._config.path),
                     settings=Settings(anonymized_telemetry=False),
@@ -240,6 +243,14 @@ class PersistentChromaStore:
 
             self._client = client
             self._collection = collection
+
+    def close(self) -> None:
+        """Release a privately owned client before inspecting a staged snapshot."""
+        with self._load_lock:
+            if self._client is not None:
+                self._client.close()
+                self._client = None
+                self._collection = None
 
     def count(self) -> int:
         collection = self._get_collection()
@@ -528,7 +539,7 @@ def main() -> int:
     from app.embedding.embedding_service import LocalEmbeddingService
 
     config = load_config(args.config)
-    embedding = LocalEmbeddingService(config.embedding)
+    embedding = LocalEmbeddingService.shared(config.embedding)
     embedding.load()
     store = PersistentChromaStore(config.chromadb, embedding.dimension)
 

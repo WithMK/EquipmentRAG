@@ -24,6 +24,17 @@ document:
 Actual documents must remain outside the repository. OCR and image-only PDF
 files are not supported in this phase.
 
+## R1 preflight and publication
+
+Run [baseline](EVALUATION.md#phase-r0) before indexing. On rc.4, document
+chunk IDs are scoped by equipment, case-folded document ID and chunk number.
+A different project or revision will not isolate a reused ID. Assign a distinct
+ID to every file and revision within an equipment scope. If collisions already
+exist, preserve the originals and rebuild in separate, verified storage.
+The folder indexer now checks previous ownership as well as the current scan.
+For scoped IDs, revision validation, encoding overrides and rollback, see
+[the R1 operator guide](INDEX_INTEGRITY.md). Managed uploads use a separate journal.
+
 ## Revision sidecar
 
 Optional metadata is supplied next to a document as either

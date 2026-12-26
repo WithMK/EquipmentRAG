@@ -35,6 +35,11 @@ class TextDocumentParser:
                     blocks.append(DocumentBlock("paragraph", remainder))
             else:
                 blocks.append(DocumentBlock("paragraph", normalized))
+        # A one-line alarm such as "E-024 진공 점검" passes str.isupper().
+        # Headings alone have no body to chunk, so preserve the original text.
+        if blocks and all(block.type == "heading" for block in blocks):
+            blocks = [DocumentBlock("paragraph", text.strip())]
+            detected_title = ""
         return build_normalized_document(
             source,
             blocks,

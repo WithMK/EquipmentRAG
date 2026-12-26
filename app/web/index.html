@@ -7,31 +7,65 @@
     <meta name="description" content="폐쇄망 설비 코드와 기술 문서를 검색하는 EquipmentRAG 로컬 화면">
     <title>EquipmentRAG · Local Knowledge Console</title>
     <link rel="stylesheet" href="/assets/styles.css">
+    <script src="/assets/manage.js" defer></script>
     <script src="/assets/app.js" defer></script>
   </head>
   <body>
+    <svg class="sprite" aria-hidden="true">
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></symbol>
+      <symbol id="i-doc" viewBox="0 0 24 24"><path d="M6 2h8l5 5v15H5V2h1M14 2v6h5M9 12h6m-6 4h6"/></symbol>
+      <symbol id="i-stack" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></symbol>
+      <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
+      <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+      <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 3v17h17M9 15V9m5 6V5m5 10v-4"/></symbol>
+      <symbol id="i-ok" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+      <symbol id="i-fail" viewBox="0 0 24 24"><path d="M10 4q2-3 4 0l8 14q1 3-2 3H4q-3 0-2-3zM12 9v5m0 3v.2"/></symbol>
+      <symbol id="i-add" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+      <symbol id="i-sync" viewBox="0 0 24 24"><path d="M20 9a8.5 8.5 0 0 0-15-3L3 9m0-6v6h6M4 15a8.5 8.5 0 0 0 15 3l2-3m0 6v-6h-6"/></symbol>
+    </svg>
     <a class="skip-link" href="#workspace">본문으로 이동</a>
-    <header class="topbar">
-      <div class="brand-block">
-        <p class="eyebrow">LOCAL KNOWLEDGE SYSTEM</p>
-        <h1>Equipment<span>RAG</span></h1>
-      </div>
-      <div class="health" aria-live="polite">
-        <span id="health-dot" class="health-dot" aria-hidden="true"></span>
-        <div>
-          <strong id="health-label">연결 확인 중</strong>
-          <small id="equipment-label">Local API</small>
+    <aside id="rail">
+      <h1><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M2 9 16 2l14 7-14 7z" fill="#69e0c4"/><path d="m2 16 14 7 14-7m-28 7 14 7 14-7" stroke="#69e0c4" stroke-width="3.5"/></svg>Equipment<span>RAG</span></h1>
+      <nav aria-label="작업 메뉴">
+        <small>작업 공간</small>
+        <button data-page="search" aria-current="page"><svg><use href="#i-search"/></svg>지식 검색</button>
+        <button data-page="docs" hidden><svg><use href="#i-doc"/></svg>문서 관리</button>
+        <button data-page="index" hidden><svg><use href="#i-stack"/></svg>색인 현황</button>
+        <small id="admin-title" hidden>운영 관리</small>
+        <button data-page="model" hidden><svg><use href="#i-cpu"/></svg>모델 관리</button>
+        <button data-page="system" hidden><svg><use href="#i-pulse"/></svg>시스템 현황</button>
+        <button data-page="quality" hidden><svg><use href="#i-chart"/></svg>품질 평가</button>
+      </nav>
+      <div class="local-mark">LOCAL WORKSPACE</div>
+    </aside>
+    <main id="workspace">
+      <header class="topbar">
+        <div><strong id="equipment-label">Local API</strong><span id="project"></span></div>
+        <div class="health" aria-live="polite">
+          <span id="health-dot" class="health-dot"></span>
+          <span id="health-label">연결 확인 중</span>
         </div>
-      </div>
-    </header>
-
-    <main id="workspace" class="workspace">
+      </header>
+      <div class="content">
+        <div class="title">
+          <div><h2 id="page-title">지식 검색</h2><p id="subtitle">질문에 맞는 문서와 코드의 출처를 확인합니다.</p></div>
+          <div class="actions">
+            <button id="refresh" hidden><svg><use href="#i-sync"/></svg>새로고침</button>
+            <button class="primary job" id="show-upload" hidden><svg><use href="#i-add"/></svg>문서 추가</button>
+          </div>
+        </div>
+        <div id="feedback" role="status" hidden></div>
+        <div id="progress" role="status" hidden>
+          <span id="task-name"></span><progress id="job-progress"></progress><span id="task-value"></span>
+        </div>
+        <section id="search" class="workspace page">
       <section class="query-panel" aria-labelledby="query-heading">
         <div class="panel-heading">
           <p class="step-number">01</p>
           <div>
             <h2 id="query-heading">질문 설정</h2>
-            <p>코드와 승인된 문서에서 근거를 찾습니다.</p>
+            <p>색인된 코드와 문서에서 근거를 찾습니다.</p>
           </div>
         </div>
 
@@ -45,6 +79,10 @@
         </div>
 
         <form id="query-form">
+          <div id="reader-field" hidden>
+            <label for="reader-key">읽기 전용 키</label>
+            <input id="reader-key" type="password" autocomplete="off" spellcheck="false">
+          </div>
           <label for="query">질문</label>
           <textarea id="query" name="query" rows="6" maxlength="8000" required placeholder="예: Loader Vacuum 알람 조건과 매뉴얼 복구 절차를 함께 설명해줘."></textarea>
 
@@ -66,6 +104,19 @@
           <details class="advanced">
             <summary>상세 필터</summary>
             <div class="advanced-grid">
+              <div>
+                <label for="document-domain">문서 영역</label>
+                <select id="document-domain" name="domain">
+                  <option value="">전체 문서</option>
+                  <option value="work">Work · 업무 기록</option>
+                  <option value="equipment">Equipment · 설비 자료</option>
+                  <option value="reference">Reference · 부품 자료</option>
+                </select>
+              </div>
+              <div>
+                <label for="model-number">부품 형번</label>
+                <input id="model-number" name="model_number" placeholder="LK-G35">
+              </div>
               <div>
                 <label for="unit">설비 Unit</label>
                 <input id="unit" name="unit" placeholder="Loader">
@@ -97,6 +148,7 @@
             <span id="submit-label">근거 기반 답변 생성</span>
             <span aria-hidden="true">→</span>
           </button>
+          <button id="cancel-button" type="button" class="ghost-button" hidden>요청 취소</button>
         </form>
       </section>
 
@@ -116,7 +168,7 @@
           <span class="notice-mark" aria-hidden="true">R</span>
           <div>
             <strong>근거 우선 분석</strong>
-            <p>답변은 색인된 Source만 사용합니다. 중요한 판단은 표시된 원문과 함께 확인하세요.</p>
+            <p>중요한 수치와 조건은 답변에 인용된 원문과 함께 확인하세요.</p>
           </div>
         </div>
 
@@ -129,9 +181,11 @@
         </article>
 
         <div id="empty-state" class="empty-state">
-          <div class="radar" aria-hidden="true"><span></span></div>
+          <div class="radar"><svg><use href="#i-search"/></svg></div>
           <h3>질문할 준비가 되었습니다</h3>
-          <p>알람 조건, IO 신호, Sequence, Interlock 또는 복구 절차를 질문해보세요.</p>
+          <p>예시를 누르면 질문을 편집할 수 있습니다.</p>
+          <button class="example">AX12 모터 형번과 정격 토크는?</button>
+          <button class="example">PreAlign에서 Table로 어떻게 이송하나요?</button>
         </div>
 
         <section id="sources-section" class="sources-section" hidden aria-labelledby="sources-heading">
@@ -142,11 +196,80 @@
           <div id="sources-list" class="sources-list"></div>
         </section>
       </section>
+        </section>
+        <section id="docs" class="page" hidden>
+          <div id="stats" class="metrics">
+            <div><svg><use href="#i-doc"/></svg><div>전체 문서<strong id="doc-total">–</strong></div></div>
+            <div><svg><use href="#i-ok"/></svg><div>색인 완료<strong id="doc-ready">–</strong></div></div>
+            <div><svg><use href="#i-clock"/></svg><div>대기 · 처리 중<strong id="doc-running">–</strong></div></div>
+            <div><svg><use href="#i-fail"/></svg><div>실패<strong id="doc-failed">–</strong></div></div>
+          </div>
+          <article class="box list-box">
+            <div class="toolbar">
+              <h3>등록 문서 <span class="badge" id="list-total"></span></h3>
+              <div class="filters">
+                <label class="find"><svg><use href="#i-search"/></svg><input id="filter" type="search" placeholder="파일명 또는 개정 검색" aria-label="파일명 또는 개정 검색"></label>
+                <select id="area" aria-label="문서 영역"><option value="">전체 영역</option><option value="work">Work</option><option value="equipment">Equipment</option><option value="reference">Reference</option><option value="other">미분류</option></select>
+                <select id="status" aria-label="색인 상태"><option value="">전체 상태</option><option value="ready">완료</option><option value="running">처리 중</option><option value="failed">실패</option><option value="excluded">제외</option></select>
+              </div>
+            </div>
+            <div class="scroll"><table><thead><tr><th>파일명</th><th>영역</th><th>색인 상태</th><th>조각 수</th><th>마지막 변경</th><th>작업</th></tr></thead><tbody id="documents"></tbody></table></div>
+            <div class="pager"><span id="page-range"></span><button id="prev">이전</button><button id="next">다음</button></div>
+          </article>
+        </section>
+        <section id="index" class="page" hidden>
+          <article class="box">
+            <h3>자동 색인</h3><p id="scan-info"></p>
+            <div id="index-summary" class="row-list"></div>
+            <div class="actions">
+              <button data-job="preview" class="job">변경 미리보기</button>
+              <button data-job="scan" class="primary job">변경 반영 · 실패 재시도</button>
+              <button data-job="reindex" class="job">전체 재색인</button>
+            </div>
+          </article>
+          <article class="box"><h3>변경 예정 문서</h3><div id="plan">미리보기를 실행하면 등록 전에 변경 사항을 확인할 수 있습니다.</div></article>
+          <article class="box"><h3>확인이 필요한 항목</h3><div id="scan-errors"></div></article>
+        </section>
+        <section id="model" class="page" hidden>
+          <div class="pair"><article class="box" id="embedding"></article><article class="box" id="reranker"></article></div>
+          <article class="box"><h3>재정렬 모델 설정</h3><p id="saved"></p>
+            <form id="profile" class="actions">
+              <label>모델<select id="profile-name"><option value="nano">KURE Nano</option><option value="base">KURE Base</option><option value="off">사용 안 함</option></select></label>
+              <label>실행 장치<select id="device"><option value="cuda:0">GPU · CUDA 0</option><option value="cpu">CPU</option></select></label>
+              <button type="submit" class="primary job">설정 저장</button>
+            </form>
+            <p>저장 후 Stop.bat과 Start.bat을 차례로 실행하세요. 문서 재색인은 필요 없습니다.</p>
+          </article>
+        </section>
+        <section id="system" class="page" hidden>
+          <div class="pair"><article class="box" id="ram"></article><article class="box" id="gpu"></article></div>
+          <article class="box" id="tokens"></article>
+        </section>
+        <section id="quality" class="page" hidden>
+          <article class="box">
+            <h3>검색 품질 시험</h3>
+            <p>모의 시험은 임시 문서로 동작합니다. 현장 시험에서는 현재 색인과 직접 선택한 JSONL 문항을 사용합니다.</p>
+            <form id="evaluate" class="actions">
+              <label>평가 방식<select id="mode"><option value="demo">모의 식별자 12문항 · 키워드 검색</option><option value="configured">현장 문항 · 현재 검색 설정</option><option value="compare">현장 문항 · Hybrid와 재정렬 비교</option></select></label>
+              <label id="cases-field" hidden>평가 문항 · 최대 100줄<input id="cases" type="file" accept=".jsonl"></label>
+              <button type="submit" class="primary job">평가 실행</button>
+            </form>
+          </article>
+          <article class="box">
+            <div class="toolbar"><h3>최근 평가 결과</h3><button id="export" hidden>공유용 집계 저장</button></div>
+            <div id="report">평가를 실행하면 근거 유지율과 실패 원인을 확인할 수 있습니다.</div>
+          </article>
+        </section>
+      </div>
     </main>
-
-    <footer>
-      <span>OFFLINE · LOCAL ONLY</span>
-      <span>EquipmentRAG Knowledge Console</span>
-    </footer>
+    <dialog id="upload" aria-labelledby="upload-title">
+      <form id="upload-form">
+        <h2 id="upload-title">문서 추가</h2><p>선택한 영역의 자동 등록 폴더에 파일을 복사합니다.</p>
+        <label>문서 영역<select id="destination"><option value="work">Work · 메일과 보고자료</option><option value="equipment">Equipment · 설비 자료</option><option value="reference">Reference · 부품 자료</option></select></label>
+        <label>파일 선택<input id="file" type="file" accept=".md,.txt,.pdf,.xlsx,.docx,.pptx" required></label>
+        <p>MD, TXT, PDF, XLSX, DOCX, PPTX · 최대 10 MiB<br>같은 이름의 파일은 덮어쓰지 않습니다.</p>
+        <div class="actions"><button type="button" id="cancel-upload">취소</button><button class="primary job" type="submit">추가하고 색인</button></div>
+      </form>
+    </dialog>
   </body>
 </html>

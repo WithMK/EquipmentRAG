@@ -37,6 +37,25 @@ class IngestionTests(unittest.TestCase):
         self.store = self.worker.store
         self.addCleanup(self.worker.close)
 
+    def test_managed_edition_defaults_to_review_and_updates_by_metadata_only(self):
+        doc = payload(metadata={"domain": "equipment", "document_id": "seq", "revision": "v2.9"})
+        with self.assertRaises(IngestionError):
+            self.store.submit("alpha", {**doc, "metadata": {"domain": "equipment", "project": "beta"}})
+        first = self.store.submit("alpha", doc)
+        self.assertFalse(self.store.search_blocked(DocumentSearchFilters()))
+        self.worker.process_one()
+        self.assertEqual(next(iter(self.vector.records.values())).metadata.document_status, "review")
+        doc["metadata"]["document_status"] = "active"
+        second = self.store.submit("alpha", {**doc, "version": first["version"]})
+        self.assertEqual(second["id"], first["id"])
+        self.assertTrue(second["index_consistent"])
+        self.assertTrue(second["blocks_search"])
+        self.assertTrue(self.store.search_blocked(DocumentSearchFilters()))
+        self.worker.process_one()
+        self.assertFalse(self.store.search_blocked(DocumentSearchFilters()))
+        hit, = self.fts.search("vacuum", 5, filters={"document_id": "seq", "is_latest": True})
+        self.assertEqual(hit.metadata.family_id, "seq")
+
     def test_upload_duplicate_replace_and_independent_project_search(self):
         first = self.store.submit('alpha', payload('E-024 oldtoken ' * 100))
         self.assertTrue(self.worker.process_one())
@@ -113,6 +132,11 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(self.store.summary('alpha')['chunks'], count)
         self.assertEqual(self.store.summary('alpha')['needs_indexing'], 1)
         self.assertTrue(self.store.list('alpha')[0]['index_consistent'])
+        self.assertFalse(self.store.list('alpha')[0]['blocks_search'])
+        # Simulate a failed replacement persisted before this fix.
+        with closing(self.store.connect()) as db, db:
+            db.execute("UPDATE documents SET data=json_set(data,'$.chunks',0)")
+        self.assertEqual(IngestionStore.inventory(self.store.root, 'alpha')[0]['chunks'], count)
         self.embedding.fail = False
         self.store.retry('alpha', queued['id'], queued['version'])
         self.worker.process_one()

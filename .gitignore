@@ -1,5 +1,7 @@
 # Python environments and caches
 .venv/
+.venv-mcp/
+/wheelhouse-mcp/
 venv/
 __pycache__/
 *.py[cod]
@@ -41,3 +43,12 @@ Desktop.ini
 build/
 dist/
 *.egg-info/
+
+# Local full-text content, WAL/SHM, field datasets and baseline reports
+/data/lexical/
+/data/evaluation/
+/examples/r0/state/
+/examples/r0/models/
+/examples/r0/results/
+/data/generations/
+/examples/r0/generations/

@@ -11,9 +11,13 @@ from typing import Any
 from dataclasses import replace
 
 from app.api import ApiRequestError, serve as serve_api
-from app import __version__
+from app import __version__, generations, quality_run
+from app.integrity import IntegrityError
+from app.embedding.embedding_service import EmbeddingError
+from app.vectorstore.chroma_store import VectorStoreError
+from app.baseline import BaselineError, build_baseline, save_baseline
 from app.chat import ConversationSession, build_search_filters, run_chat
-from app.config import AppConfig, ConfigError, load_config
+from app.config import AppConfig, ConfigError, RERANKERS, load_config
 from app.document_indexer import (
     DocumentIndexerError,
     IncrementalDocumentIndexer,
@@ -23,6 +27,7 @@ from app.evaluation import (
     EvaluationError,
     evaluate_retrieval,
     format_evaluation_report,
+    search_settings,
 )
 from app.indexer import IncrementalSourceIndexer, IndexerError
 from app.rag_service import RagError, RagService, format_rag_answer, format_rag_sources
@@ -47,6 +52,7 @@ def build_status(config: AppConfig) -> dict[str, object]:
 
     return {
         "version": __version__,
+        "generation_id": config.generation_id,
         "equipment": config.equipment.name,
         "project_root": str(config.project_root),
         "code_source": {
@@ -63,6 +69,11 @@ def build_status(config: AppConfig) -> dict[str, object]:
         "embedding_model": {
             "path": str(config.embedding.model_path),
             "exists": config.embedding.model_path.is_dir(),
+            "device": config.embedding.device,
+            "precision": config.embedding.precision,
+            "batch_size": config.embedding.batch_size,
+            "vram_limit_mib": config.embedding.vram_limit_mib,
+            "cpu_fallback": config.embedding.cpu_fallback,
         },
         "chromadb": {
             "path": str(config.chromadb.path),
@@ -76,6 +87,8 @@ def build_status(config: AppConfig) -> dict[str, object]:
             "provider": config.llm.provider,
             "base_url": config.llm.base_url,
             "model": config.llm.model,
+            **({"context_tokens": config.llm.context_tokens, "output_tokens": config.llm.output_tokens,
+                "safety_tokens": config.llm.safety_tokens} if config.llm.context_tokens else {}),
         },
         "search": {
             "mode": config.search.mode,
@@ -95,6 +108,12 @@ def build_status(config: AppConfig) -> dict[str, object]:
                 and config.search.lexical_path.is_file()
             ),
             "rrf_k": config.search.rrf_k,
+            "reranker": config.search.reranker,
+            "reranker_device": config.search.reranker_device,
+            "reranker_precision": config.search.reranker_precision,
+            "reranker_batch_size": config.search.reranker_batch_size,
+            "reranker_max_length": config.search.reranker_max_length,
+            "reranker_cpu_fallback": config.search.reranker_cpu_fallback,
             "reranker_model_path": (
                 str(config.search.reranker_model_path)
                 if config.search.reranker_model_path
@@ -231,7 +250,7 @@ def format_status(status: dict[str, object]) -> str:
                 )
             ),
             (
-                "Reranker: "
+                f"Reranker: {search['reranker']} ({search['reranker_device'] or 'auto'}) "
                 + (
                     "ready"
                     if search["reranker_ready"]
@@ -256,7 +275,8 @@ def _state_label(state: dict[str, object]) -> str:
 
 
 def _load_command_config(args: argparse.Namespace) -> AppConfig:
-    config = load_config(args.config)
+    config = load_config(args.config, resolve_generation=args.command != "baseline",
+                         reranker=getattr(args, "reranker", None))
     if getattr(args, "chroma_path", None):
         config = replace(
             config,
@@ -279,6 +299,9 @@ def _load_command_config(args: argparse.Namespace) -> AppConfig:
             search_updates[field_name] = value
     reranker_path = getattr(args, "reranker_model_path", None)
     if reranker_path:
+        # Keep CLI custom models independent of the shipped KURE defaults.
+        search_updates.update(reranker="custom", reranker_max_length=None,
+                              reranker_precision="auto", reranker_batch_size=None)
         search_updates["reranker_model_path"] = (
             Path(reranker_path).expanduser().resolve(strict=False)
         )
@@ -345,7 +368,13 @@ def _run_index(args: argparse.Namespace) -> int:
             ),
         )
 
-    shared_embedding = LocalEmbeddingService(config.embedding)
+    shared_embedding = LocalEmbeddingService.shared(config.embedding)
+    if (args.source_type == "all" and not args.dry_run
+            and config.document and config.document.enabled):
+        # Validate all document owners before even the code index can change.
+        IncrementalDocumentIndexer(config, embedding=shared_embedding).run(
+            dry_run=True, full_reindex=args.full
+        )
     reports: dict[str, object] = {}
     if args.source_type in {"code", "all"}:
         reports["code"] = IncrementalSourceIndexer(
@@ -493,9 +522,44 @@ def _run_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_integrity(args: argparse.Namespace) -> int:
+    if args.command == "check-index":
+        config = load_config(args.config)
+        report = generations.verify(config, args.source_type)
+    else:
+        config = load_config(args.config, resolve_generation=False)
+        if args.action == "build":
+            report = generations.build(config, args.source_type)
+        elif args.action == "activate":
+            report = generations.switch(config, args.id)
+        else:
+            report = generations.switch(config, rollback=True)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report.get("ok", True) else 1
+
+
+def _run_baseline(args: argparse.Namespace) -> int:
+    config = _load_command_config(args)
+    report = build_baseline(
+        config, source_type=args.source_type, hash_models=args.hash_models,
+        dataset=Path(args.dataset) if args.dataset else None,
+    )
+    if args.output:
+        save_baseline(config, Path(args.output), report)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"Source files: {report['counts']}")
+        print(f"Inventory SHA256: {report['inventory_sha256']}")
+        print(f"Collision groups: {len(report['collisions'])}")
+        for conflict in report["collisions"]:
+            print(f"  {conflict['reason']}: {conflict['paths']}")
+    return 1 if report["collisions"] or not report["files"] else 0
+
+
 def _run_evaluate(args: argparse.Namespace) -> int:
     config = _load_command_config(args)
-    for name in ("min_hit_rate", "min_recall", "min_mrr"):
+    for name in ("min_hit_rate", "min_recall", "min_mrr", "min_complete_rate", "min_mixed_complete_rate"):
         value = getattr(args, name)
         if not 0 <= value <= 1:
             raise EvaluationError(
@@ -506,7 +570,8 @@ def _run_evaluate(args: argparse.Namespace) -> int:
         Path(args.dataset),
         default_top_k=args.top_k,
     )
-    payload = report.to_dict()
+    payload = report.summary() if args.summary_only else report.to_dict()
+    payload.update(app_version=__version__, search=search_settings(config))
     if args.output:
         output_path = Path(args.output).expanduser().resolve(strict=False)
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -516,13 +581,18 @@ def _run_evaluate(args: argparse.Namespace) -> int:
         )
     print(
         json.dumps(payload, ensure_ascii=False, indent=2)
-        if args.json
+        if args.json or args.summary_only
         else format_evaluation_report(report)
     )
     passed = (
         report.hit_rate >= args.min_hit_rate
         and report.recall_at_k >= args.min_recall
         and report.mrr >= args.min_mrr
+        and report.complete_rate >= args.min_complete_rate
+        and (not args.min_mixed_complete_rate or (
+            report.mixed_complete_rate is not None
+            and report.mixed_complete_rate >= args.min_mixed_complete_rate
+        ))
     )
     if not passed:
         print("Evaluation quality threshold was not met.", file=sys.stderr)
@@ -567,7 +637,9 @@ def _add_retrieval_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--candidate-multiplier", type=int)
     parser.add_argument("--semantic-weight", type=float)
     parser.add_argument("--lexical-weight", type=float)
-    parser.add_argument("--reranker-model-path")
+    selector = parser.add_mutually_exclusive_group()
+    selector.add_argument("--reranker", choices=RERANKERS)
+    selector.add_argument("--reranker-model-path")
     parser.add_argument("--reranker-weight", type=float)
     parser.add_argument("--reranker-device")
 
@@ -581,6 +653,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = commands.add_parser("status", help="Show local readiness and index state")
     _add_config_arguments(status)
+    status.add_argument("--reranker", choices=RERANKERS)
     status.add_argument("--json", action="store_true")
     status.set_defaults(handler=_run_status)
 
@@ -624,21 +697,60 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the local retrieval and answer JSON API",
     )
     _add_config_arguments(serve)
+    serve.add_argument("--reranker", choices=RERANKERS)
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
     serve.add_argument("--allow-remote", action="store_true")
     serve.set_defaults(handler=_run_serve)
 
+    check = commands.add_parser("check-index", help="Audit a stopped folder index on a copy")
+    check.add_argument("--config", default="config/config.yaml")
+    _add_source_type(check)
+    check.set_defaults(handler=_run_integrity)
+    generations_cli = commands.add_parser("generation", help="Manage isolated folder indexes")
+    actions = generations_cli.add_subparsers(dest="action", required=True)
+    for action in ("build", "activate", "rollback"):
+        command = actions.add_parser(action)
+        command.add_argument("--config", required=True)
+        if action == "build":
+            _add_source_type(command)
+        elif action == "activate":
+            command.add_argument("--id", required=True)
+        command.set_defaults(handler=_run_integrity)
+
+    baseline = commands.add_parser(
+        "baseline", help="Inventory filesystem inputs without loading models or opening indexes",
+    )
+    _add_config_arguments(baseline)
+    _add_source_type(baseline)
+    baseline.add_argument("--dataset", help="Validate an evaluation JSONL without retrieval")
+    baseline.add_argument("--hash-models", action="store_true", help="Hash model files")
+    baseline.add_argument("--output", help="Create a new local JSON report")
+    baseline.add_argument("--json", action="store_true")
+    baseline.set_defaults(handler=_run_baseline)
+
+    quality_run.add_arguments(commands.add_parser(
+        "quality", help="Compare ranked retrieval and actual agent evidence against a local JSONL dataset",
+    ))
     evaluate = commands.add_parser(
         "evaluate",
         help="Measure offline retrieval quality from a JSONL dataset",
     )
     _add_config_arguments(evaluate)
+    evaluate.add_argument("--reranker", choices=RERANKERS)
     evaluate.add_argument("--dataset", required=True)
     evaluate.add_argument("--top-k", type=int)
     evaluate.add_argument("--min-hit-rate", type=float, default=0.0)
     evaluate.add_argument("--min-recall", type=float, default=0.0)
     evaluate.add_argument("--min-mrr", type=float, default=0.0)
+    evaluate.add_argument("--min-complete-rate", type=float, default=0.0)
+    evaluate.add_argument(
+        "--min-mixed-complete-rate", type=float, default=0.0,
+        help="Require complete evidence for cases expecting both code and document (0 disables)",
+    )
+    evaluate.add_argument("--search-mode", choices=("semantic", "hybrid"))
+    evaluate.add_argument("--summary-only", action="store_true",
+                          help="JSON metrics and failure IDs without source details")
     evaluate.add_argument("--output")
     evaluate.add_argument("--json", action="store_true")
     evaluate.set_defaults(handler=_run_evaluate)
@@ -652,6 +764,11 @@ def main() -> int:
         return args.handler(args)
     except (
         ConfigError,
+        BaselineError,
+        IntegrityError,
+        EmbeddingError,
+        VectorStoreError,
+        OSError,
         IndexerError,
         DocumentIndexerError,
         SearchError,

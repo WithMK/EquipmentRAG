@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any, Mapping, Sequence
 
 import yaml
+
+
+DEFAULT_GPU_MIB = 6144
+RERANKERS = ("base", "nano", "off")
 
 
 class ConfigError(ValueError):
@@ -59,6 +64,9 @@ class EmbeddingConfig:
     batch_size: int
     device: str | None
     normalize_embeddings: bool
+    precision: str = "auto"
+    vram_limit_mib: int | None = None
+    cpu_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -81,6 +89,17 @@ class SearchConfig:
     lexical_backend: str = "candidate"
     lexical_path: Path | None = None
     rrf_k: int = 60
+    term_aliases: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    reranker: str = "off"
+    reranker_batch_size: int | None = None
+    reranker_precision: str = "auto"
+    reranker_cpu_fallback: bool = False
+    reranker_max_length: int | None = None
+
+    def __post_init__(self):
+        if self.reranker in ("base", "nano") and not re.fullmatch(
+                r"cpu|cuda(?::[0-9]+)?", self.reranker_device or ""):
+            raise ConfigError("search.reranker_device must be cpu, cuda or cuda:N")
 
 
 @dataclass(frozen=True)
@@ -89,12 +108,58 @@ class LlmConfig:
     base_url: str
     model: str
     request_timeout_seconds: int
+    context_tokens: int | None = None
+    output_tokens: int = 4096
+    safety_tokens: int = 1024
 
 
 @dataclass(frozen=True)
 class LoggingConfig:
     level: str
     path: Path
+
+
+@dataclass(frozen=True)
+class ReadGrant:
+    """One server-administered reader identity and approved deployment."""
+
+    token_env: str
+    equipment: str
+    software_build: str
+    generation: str
+    project: str | None = None
+    repository: str | None = None
+    allow_answer: bool = False
+    source_commit: str | None = None
+
+
+def _read_grants(data: Mapping[str, Any]) -> tuple[ReadGrant, ...]:
+    if "read_access" not in data:
+        return ()
+    rows = data["read_access"]
+    if not isinstance(rows, list) or not rows:
+        raise ConfigError("read_access must contain at least one grant")
+    grants = []
+    for row in rows:
+        if not isinstance(row, Mapping) or set(row) - ReadGrant.__dataclass_fields__.keys():
+            raise ConfigError("Invalid read_access fields")
+        entry = ReadGrant(
+            token_env=_required_string(row, "token_env", "read_access"),
+            equipment=_required_string(row, "equipment", "read_access"),
+            software_build=_required_string(row, "software_build", "read_access"),
+            generation=_required_string(row, "generation", "read_access"),
+            project=_optional_string(row, "project", "read_access"),
+            repository=_optional_string(row, "repository", "read_access"),
+            source_commit=_optional_string(row, "source_commit", "read_access"),
+            allow_answer=_boolean(row, "allow_answer", "read_access") if "allow_answer" in row else False,
+        )
+        if (not re.fullmatch(r"[A-Z_][A-Z_0-9]*", entry.token_env)
+                or not re.fullmatch(r"[a-f0-9]{32}", entry.generation)
+                or (entry.source_commit and (not entry.repository or not re.fullmatch(r"[0-9a-fA-F]{40}", entry.source_commit)))
+                or not (entry.project or entry.repository)):
+            raise ConfigError("Invalid token name, scope or generation in read_access")
+        grants.append(entry)
+    return tuple(grants)
 
 
 @dataclass(frozen=True)
@@ -109,11 +174,25 @@ class AppConfig:
     logging: LoggingConfig
     document: DocumentConfig | None = None
     visual: VisualDocumentConfig | None = None
+    read_access: tuple[ReadGrant, ...] = ()
+    generation_root: Path | None = None
+    generation_id: str | None = None
+    generation_sources: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.generation_id:
+            directory = self.generation_root / self.generation_id
+            if self.chromadb.path != directory / "chroma" or (
+                self.search.lexical_backend == "sqlite_fts5"
+                and self.search.lexical_path != directory / "lexical.db"
+            ):
+                raise ConfigError("Cannot override a published generation's storage paths")
 
     def safe_summary(self) -> dict[str, Any]:
         """Return a JSON-compatible summary without credential fields."""
 
         summary = asdict(self)
+        summary["search"]["term_alias_count"] = len(summary["search"].pop("term_aliases"))
         return _paths_to_strings(summary)
 
 
@@ -230,7 +309,10 @@ def _resolve_path(raw_path: str, project_root: Path) -> Path:
     return expanded.resolve(strict=False)
 
 
-def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
+def load_config(
+    config_path: str | Path = "config/config.yaml", *, resolve_generation: bool = True,
+    reranker: str | None = None,
+) -> AppConfig:
     """Load and validate a YAML configuration file.
 
     Relative values in the YAML file are resolved from the project root, which
@@ -255,6 +337,9 @@ def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
     embedding = _section(parsed, "embedding")
     chromadb = _section(parsed, "chromadb")
     search = _section(parsed, "search")
+    if reranker is not None:
+        search = {**search, "reranker": reranker, "reranker_model_path": None}
+    search_config = _build_search_config(search, project_root)
     llm = _section(parsed, "llm")
     logging_config = _section(parsed, "logging")
     document_data = parsed.get("document")
@@ -316,7 +401,35 @@ def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
     if level not in {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}:
         raise ConfigError("'logging.level' is invalid")
 
-    return AppConfig(
+    device = _optional_string(embedding, "device", "embedding")
+    precision = embedding.get("precision", "auto")
+    if precision not in ("auto", "float16"):
+        raise ConfigError("embedding.precision must be auto or float16")
+    limit = _positive_int(embedding, "vram_limit_mib", "embedding") if "vram_limit_mib" in embedding else None
+    fallback = _boolean(embedding, "cpu_fallback", "embedding") if "cpu_fallback" in embedding else False
+    if search_config.reranker in ("base", "nano") and search_config.reranker_device.startswith("cuda"):
+        # Upgrading an auto-device YAML must not leave BGE outside the managed GPU budget.
+        if device is None:
+            device = search_config.reranker_device
+        if device.startswith("cuda") and limit is None:
+            limit = DEFAULT_GPU_MIB
+            fallback = embedding.get("cpu_fallback", True)
+    if (limit or fallback or precision != "auto") and not re.fullmatch(r"cuda(?::[0-9]+)?", device or ""):
+        raise ConfigError("GPU options require embedding.device cuda or cuda:N")
+
+    context = _positive_int(llm, "context_tokens", "llm") if "context_tokens" in llm else None
+    output = _optional_positive_int(llm, "output_tokens", "llm", 4096)
+    safety = _non_negative_int(llm, "safety_tokens", "llm") if "safety_tokens" in llm else 1024
+    if context is not None:
+        if provider != "llama_cpp" or context <= output + safety:
+            raise ConfigError("llm.context_tokens requires llama_cpp and space for input after output and safety")
+    elif "output_tokens" in llm or "safety_tokens" in llm:
+        raise ConfigError("Set llm.context_tokens to enable token management")
+
+    root = _optional_string(parsed, "generation_root", "config")
+    config = AppConfig(
+        read_access=_read_grants(parsed),
+        generation_root=_resolve_path(root, project_root) if root else None,
         project_root=project_root,
         equipment=EquipmentConfig(name=_required_string(equipment, "name", "equipment")),
         source=SourceConfig(
@@ -331,7 +444,7 @@ def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
                 _required_string(embedding, "model_path", "embedding"), project_root
             ),
             batch_size=_positive_int(embedding, "batch_size", "embedding"),
-            device=_optional_string(embedding, "device", "embedding"),
+            device=device, precision=precision, vram_limit_mib=limit, cpu_fallback=fallback,
             normalize_embeddings=_boolean(
                 embedding, "normalize_embeddings", "embedding"
             ),
@@ -340,9 +453,10 @@ def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
             path=_resolve_path(_required_string(chromadb, "path", "chromadb"), project_root),
             collection_name=_required_string(chromadb, "collection_name", "chromadb"),
         ),
-        search=_build_search_config(search, project_root),
+        search=search_config,
         llm=LlmConfig(
             provider=provider,
+            context_tokens=context, output_tokens=output, safety_tokens=safety,
             base_url=_required_string(llm, "base_url", "llm").rstrip("/"),
             model=_required_string(llm, "model", "llm"),
             request_timeout_seconds=_positive_int(
@@ -357,6 +471,72 @@ def load_config(config_path: str | Path = "config/config.yaml") -> AppConfig:
         ),
         document=document_config,
         visual=_build_visual_config(visual_data, project_root),
+    )
+    if config.read_access and not config.generation_root:
+        raise ConfigError("read_access requires a published generation_root")
+    if config.generation_root and resolve_generation:
+        from app.generations import active_config
+
+        return active_config(config)
+    return config
+
+
+def _term_aliases(search: Mapping[str, Any]) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    table = search.get("term_aliases", {})
+    if not isinstance(table, Mapping) or len(table) > 256:
+        raise ConfigError("search.term_aliases must be a mapping of up to 256 terms")
+
+    def valid(word):
+        return isinstance(word, str) and re.fullmatch(r"[a-zA-Z_가-힣]{2,48}", word)
+
+    result = {}
+    for key, values in table.items():
+        if (not valid(key) or key.casefold() in result or not isinstance(values, list)
+                or not 1 <= len(values) <= 8 or not all(valid(word) for word in values)):
+            raise ConfigError("Invalid or duplicate search.term_aliases entry")
+        result[key.casefold()] = tuple(dict.fromkeys(values))
+    return tuple(result.items())
+
+
+def _reranker_options(search: Mapping[str, Any], project_root: Path) -> dict[str, Any]:
+    """Resolve a named local export or the original, explicit CrossEncoder path."""
+    reranker_path_value = _optional_string(search, "reranker_model_path", "search")
+    # Keep old YAML files with a custom path or no reranker working as before.
+    profile = search.get("reranker", "off")
+    if profile is False:  # PyYAML also parses unquoted "off" as False.
+        profile = "off"
+    if not isinstance(profile, str) or profile.strip().lower() not in RERANKERS:
+        raise ConfigError("search.reranker must be base, nano or off")
+    profile = profile.strip().lower()
+    if reranker_path_value and "reranker" in search:
+        raise ConfigError("Choose search.reranker or search.reranker_model_path, not both")
+    if reranker_path_value:
+        profile = "custom"
+    kure = profile in ("base", "nano")
+    if kure:
+        directory = _optional_string(search, "reranker_models_dir", "search") or "./models"
+        reranker_path_value = str(Path(directory) / f"KURE-Reranker-{profile}")
+    reranker_device = _optional_string(search, "reranker_device", "search")
+    if kure:
+        reranker_device = reranker_device or "cuda:0"
+    precision = search.get("reranker_precision", "bfloat16" if kure else "auto")
+    if precision not in ("auto", "float16", "bfloat16", "float32"):
+        raise ConfigError("Invalid search.reranker_precision")
+    batch = {"base": 2, "nano": 8}.get(profile)
+    if "reranker_batch_size" in search:
+        batch = _positive_int(search, "reranker_batch_size", "search")
+    length = 8192 if kure else None
+    if "reranker_max_length" in search:
+        length = _positive_int(search, "reranker_max_length", "search")
+        if kure and length > 8192:
+            raise ConfigError("KURE search.reranker_max_length cannot exceed 8192")
+    cpu_fallback = (_boolean(search, "reranker_cpu_fallback", "search")
+                    if "reranker_cpu_fallback" in search else kure)
+    return dict(
+        reranker=profile, reranker_device=reranker_device, reranker_batch_size=batch,
+        reranker_precision=precision, reranker_cpu_fallback=cpu_fallback, reranker_max_length=length,
+        reranker_model_path=_resolve_path(reranker_path_value, project_root) if reranker_path_value else None,
+        reranker_weight=_optional_number(search, "reranker_weight", "search", 0.5),
     )
 
 
@@ -386,14 +566,6 @@ def _build_search_config(
         raise ConfigError(
             "'search.semantic_weight' and 'search.lexical_weight' cannot both be zero"
         )
-    reranker_path_value = search.get("reranker_model_path")
-    if reranker_path_value is not None and (
-        not isinstance(reranker_path_value, str) or not reranker_path_value.strip()
-    ):
-        raise ConfigError(
-            "'search.reranker_model_path' must be a non-empty string or null"
-        )
-    reranker_device = _optional_string(search, "reranker_device", "search")
     exact_match_enabled = search.get("exact_match_enabled", True)
     if not isinstance(exact_match_enabled, bool):
         raise ConfigError("'search.exact_match_enabled' must be a boolean")
@@ -425,18 +597,7 @@ def _build_search_config(
         ),
         semantic_weight=semantic_weight,
         lexical_weight=lexical_weight,
-        reranker_model_path=(
-            _resolve_path(reranker_path_value, project_root)
-            if isinstance(reranker_path_value, str)
-            else None
-        ),
-        reranker_weight=_optional_number(
-            search,
-            "reranker_weight",
-            "search",
-            0.5,
-        ),
-        reranker_device=reranker_device,
+        **_reranker_options(search, project_root),
         exact_match_enabled=exact_match_enabled,
         lexical_backend=lexical_backend.strip().lower(),
         lexical_path=(
@@ -445,6 +606,7 @@ def _build_search_config(
             else None
         ),
         rrf_k=_optional_positive_int(search, "rrf_k", "search", 60),
+        term_aliases=_term_aliases(search),
     )
 
 
