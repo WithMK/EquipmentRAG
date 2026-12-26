@@ -16,6 +16,7 @@ from app.access import in_scope
 from app.knowledge import DOMAINS, axis_installation, part_axes, policy_warnings, preferences, rank_sources
 from app.evidence import HOLDS, answer_issue, context_issue, signal_hits, source_signals, supporting_hits
 from app.embedding.embedding_service import LocalEmbeddingService
+from app.embedding.query import query_scope
 from app.llm.base import ChatMessage, LlmClient, LlmError, LlmResponse, LlmUsage
 from app.llm.factory import create_llm_client
 from app.llm.llama_client import TokenBudgetExceeded, TokenCounterUnavailable
@@ -472,6 +473,7 @@ class RagService:
         )
         return sources
 
+    @query_scope()
     def retrieve_with_status(
         self, query: str, *, top_k: int | None = None,
         filters: CodeSearchFilters | DocumentSearchFilters | UnifiedSearchFilters | None = None,
@@ -1191,50 +1193,29 @@ def _build_user_message(question: str, sources: Sequence[RagSource]) -> str:
 
 
 def _format_context_source(source: RagSource) -> str:
+    # Keep the complete evidence and all available locators. Empty metadata
+    # rows otherwise recur for every source in the local LLM prompt.
+    header = [f"===== SOURCE {source.source_id} BEGIN =====", f"Score: {source.score:.6f}",
+              f"File: {source.file_name}"]
     if source.source_type == "document":
-        section = source.subsection or source.section or "Unknown"
-        return "\n".join(
-            (
-                f"===== SOURCE {source.source_id} BEGIN =====",
-                f"Score: {source.score:.6f}",
-                f"File: {source.file_name}",
-                f"Domain: {source.domain or 'unclassified'}",
-                f"Unit: {source.unit}",
-                f"Manufacturer / model: {source.manufacturer} {source.model_number}",
-                f"Author / date: {source.author} {source.created_date}",
-                f"Type: {source.document_type or 'Unknown'}",
-                f"Revision: {source.revision or 'Unknown'}",
-                f"Status: {source.document_status or 'Unknown'}",
-                f"Section: {section}",
-                f"Page: {source.page or 'Unknown'}",
-                f"Slide: {source.slide or 'Unknown'}",
-                f"Sheet: {source.sheet or 'Unknown'}",
-                f"Cells: {source.cell_range or 'Unknown'}",
-                f"Path: {source.file_path or source.relative_path}",
-                "Text:",
-                source.code,
-                f"===== SOURCE {source.source_id} END =====",
-            )
+        fields = (
+            ("Domain", source.domain), ("Unit", source.unit),
+            ("Manufacturer / model", f"{source.manufacturer} {source.model_number}".strip()),
+            ("Author / date", f"{source.author} {source.created_date}".strip()),
+            ("Type", source.document_type), ("Revision", source.revision), ("Status", source.document_status),
+            ("Section", source.subsection or source.section), ("Page", source.page), ("Slide", source.slide),
+            ("Sheet", source.sheet), ("Cells", source.cell_range),
         )
-    line_range = (
-        f"{source.start_line}-{source.end_line}"
-        if source.start_line > 0
-        else "Unknown"
-    )
-    return "\n".join(
-        (
-            f"===== SOURCE {source.source_id} BEGIN =====",
-            f"Score: {source.score:.6f}",
-            f"File: {source.file_name}",
-            f"Class: {source.class_name or 'Unknown'}",
-            f"Method: {source.method_name or 'Unknown'}",
-            f"Lines: {line_range}",
-            f"Path: {source.file_path or source.relative_path}",
-            "Code:",
-            source.code,
-            f"===== SOURCE {source.source_id} END =====",
-        )
-    )
+        label = "Text:"
+    else:
+        fields = (("Class", source.class_name), ("Method", source.method_name),
+                  ("Lines", f"{source.start_line}-{source.end_line}" if source.start_line > 0 else ""))
+        label = "Code:"
+    header.extend(f"{key}: {value}" for key, value in fields if value)
+    path = source.file_path or source.relative_path
+    if path:
+        header.append(f"Path: {path}")
+    return "\n".join((*header, label, source.code, f"===== SOURCE {source.source_id} END ====="))
 
 
 def _hold(question: str, sources: tuple[RagSource, ...], reason: str) -> RagAnswer:

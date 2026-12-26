@@ -41,8 +41,9 @@ function renderDiagnostics(report, result, {text, pair, pct, num, names, date}) 
     pair(block, "첫 결과 적중률", pct(metrics.hit_at_1));
     pair(block, "필수 근거 전달률", pct(metrics.context_recall));
     pair(block, "보류 판단 성공률", pct(metrics.hold_pass_rate));
-    pair(block, "평균 근거 토큰 · 추정", num(Math.round(metrics.mean_context_tokens)));
+    pair(block, "평균 근거 토큰 · 추정", metrics.mean_context_tokens == null ? "–" : num(Math.round(metrics.mean_context_tokens)));
     pair(block, "검색부터 근거 전달까지 P95", ms(metrics.p95_context_ms));
+    pair(block, "질문 임베딩 호출 / 문항 수", num(stages.embedding_calls) + " / " + num(metrics.cases));
     pair(block, "평균 임베딩", ms(stages.embedding_ms));
     pair(block, "평균 검색·근거 구성", ms(stages.retrieval_ms));
     pair(block, "평균 재정렬", mode === "hybrid" ? "–" : ms(stages.reranker_ms));
@@ -55,6 +56,14 @@ function renderDiagnostics(report, result, {text, pair, pct, num, names, date}) 
     pair(prior, "첫 결과 적중률", pct(old.hit_at_1) + " → " + pct(ranked.hit_at_1));
     pair(prior, "필수 근거 전달률", pct(old.recall) + " → " + pct(ranked.context_recall));
     pair(prior, "근거 전달 P95", ms(old.p95_ms) + " → " + ms(ranked.p95_context_ms));
+    const stage = s.stages.reranked;
+    if (old.embedding_calls != null && old.cases > 0) {
+      pair(prior, "문항당 임베딩 호출", num(old.embedding_calls / old.cases) + " → " + num(stage.embedding_calls / ranked.cases));
+    }
+    if (old.embedding_ms != null) pair(prior, "평균 임베딩", ms(old.embedding_ms) + " → " + ms(stage.embedding_ms));
+    if (old.mean_context_tokens != null && ranked.mean_context_tokens != null) {
+      pair(prior, "평균 근거 토큰 · 추정", num(Math.round(old.mean_context_tokens)) + " → " + num(Math.round(ranked.mean_context_tokens)));
+    }
     report.append(prior);
   }
   add(...["embedding", "reranker"].map(role => {

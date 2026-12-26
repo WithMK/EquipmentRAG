@@ -11,6 +11,7 @@ from typing import Any, Protocol
 
 from app.index_guard import check_read
 from app.config import AppConfig, ConfigError, load_config
+from app.embedding.query import query_vector
 from app.embedding.embedding_service import EmbeddingError, LocalEmbeddingService
 from app.vectorstore.chroma_store import (
     PersistentChromaStore,
@@ -131,7 +132,7 @@ class SemanticCodeSearch:
         )
 
         try:
-            query_embedding = self._embedding.embed_query(query.strip())
+            query_embedding = query_vector(self._embedding, query.strip())
             matches = self._get_vector_store().search(
                 query_embedding,
                 limit,
@@ -168,7 +169,7 @@ class SemanticCodeSearch:
             equipment=self._config.equipment.name
         )
         try:
-            query_embedding = self._embedding.embed_query(query.strip())
+            query_embedding = query_vector(self._embedding, query.strip())
             matches: dict[str, SearchResult] = {}
             for term in terms:
                 for match in self._get_vector_store().search(

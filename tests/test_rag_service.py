@@ -427,6 +427,9 @@ class RagServiceTests(unittest.TestCase):
         self.assertEqual(search.calls, [("Loader interlock?", None, filters)])
         messages, _, _ = self.llm.calls[-1]
         self.assertEqual(messages[0], ChatMessage("system", DOCUMENT_SYSTEM_PROMPT))
+        self.assertNotIn("Unknown", messages[1].content)
+        self.assertNotIn("Slide:", messages[1].content)
+        self.assertNotIn("Manufacturer / model:", messages[1].content)
         self.assertIn("Revision: Rev.3", messages[1].content)
         self.assertIn("Page: 17", messages[1].content)
         self.assertIn("Text:\nVacuum sensor", messages[1].content)

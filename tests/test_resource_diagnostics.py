@@ -71,7 +71,7 @@ class DiagnosticTests(unittest.TestCase):
         for mode in diagnostics.MODES:
             self.assertEqual(len(profiles[mode]["cases"]), 36)
             self.assertEqual(summary["profiles"][mode]["cases"], 36)
-            self.assertGreater(summary["stages"][mode]["embedding_calls"], 0)
+            self.assertEqual(summary["stages"][mode]["embedding_calls"], 36)
         self.assertEqual(summary["stages"]["hybrid"]["reranker_calls"], 0)
         self.assertGreater(summary["stages"]["reranked"]["reranker_calls"], 0)
         self.assertEqual(sentinel.read_bytes(), b"never open this collection")
@@ -161,6 +161,25 @@ class DiagnosticTests(unittest.TestCase):
         self.assertIn("history", failed["warnings"])
         self.assertEqual(path.read_bytes(), previous)
         self.assertEqual(list(self.root.glob("tmp*")), [])
+
+    def test_history_upgrades_older_baselines_and_ignores_non_numeric_measurements(self):
+        summary = dict(format="equipment-diagnostics-v1", ranker="nano", rounds=1, warnings=[],
+                       profiles={"reranked": dict(hit_at_1=.5, context_recall=.7, p95_context_ms=85, cases=12, failed=1)})
+        diagnostics.remember(self.root, summary)
+        current = dict(summary, stages={"reranked": {"embedding_calls": 12, "embedding_ms": 8.5}})
+        current["profiles"]["reranked"]["mean_context_tokens"] = 123
+        diagnostics.remember(self.root, current)
+        self.assertNotIn("embedding_ms", current["previous"])
+        path = self.root / "diagnostics.json"
+        saved = json.loads(path.read_bytes())
+        saved["embedding_ms"] = "private"
+        path.write_text(json.dumps(saved))
+        followup = dict(summary)
+        diagnostics.remember(self.root, followup)
+        previous = followup["previous"]
+        self.assertEqual(previous["embedding_calls"], 12)
+        self.assertEqual(previous["mean_context_tokens"], 123)
+        self.assertNotIn("embedding_ms", previous)
 
     def test_growth_requires_repeated_live_allocation_increases_on_the_same_gpu(self):
         def point(size, gpu="0"):
