@@ -7,10 +7,14 @@ function createProfilePanel({$, names, text, num, gib, submit}) {
   const cpu = "cpu";
   const label = d => d === cpu ? "CPU" : d === "cuda:0" ? "GPU" : d;
   let info, revision, selected, dirty = false, locked = false;
+  let draftLimit;
   const same = (a, b) => Object.keys(a).every(k => a[k] === b[k]);
 
   function tier(v) {
-    return Object.keys(info.presets).find(k => same(v, info.presets[k].settings)) || "custom";
+    return Object.keys(info.presets).find(k => {
+      const preset = info.presets[k].settings;
+      return same(v, info.provider === "ollama" ? {...preset, model: v.model} : preset);
+    }) || "custom";
   }
 
   function summary(v) {
@@ -31,6 +35,7 @@ function createProfilePanel({$, names, text, num, gib, submit}) {
   }
 
   function fill(values) {
+    draftLimit = values.limit || 4096;
     for (const [k, value] of Object.entries(values)) $(fields[k]).value = value ?? "";
   }
 
@@ -42,7 +47,8 @@ function createProfilePanel({$, names, text, num, gib, submit}) {
     $("device").disabled = $("profile-name").value === "off";
     const onGpu = $("bge-device").value !== cpu || (!$("device").disabled && $("device").value !== cpu);
     if (!onGpu) limit.value = 0;
-    else if (limit.disabled && limit.value === "0") limit.value = info.saved.limit || 4096;
+    else if (limit.disabled && limit.value === "0") limit.value = draftLimit;
+    else if (limit.valueAsNumber > 0 && limit.validity.valid) draftLimit = limit.valueAsNumber;
     limit.disabled = !onGpu;
     const v = read();
     const warnings = [], errors = [];
@@ -70,10 +76,17 @@ function createProfilePanel({$, names, text, num, gib, submit}) {
       }
     }
     if (ollama) {
-      if (v.model !== info.saved.model && !server.models.includes(v.model)) errors.push("설치된 Ollama 모델명을 선택하세요.");
+      if (!server.models.includes(v.model) && (server.models.length || v.model !== info.saved.model)) {
+        errors.push("설치된 Ollama 모델명을 선택하세요.");
+      }
     } else {
       if (v.context <= v.output + v.safety) errors.push("출력과 여유분을 제외한 입력 공간이 필요합니다.");
-      if (server.context && v.context > server.context) warnings.push("현재 서버 슬롯은 " + num(server.context) + " 토큰입니다. 실제 입력은 서버 한도로 제한됩니다.");
+      else if (ready && server.context && v.context > server.context) {
+        const slot = "현재 서버 슬롯은 " + num(server.context) + " 토큰입니다. ";
+        warnings.push(slot + (server.context <= v.output + v.safety ?
+          "입력 공간이 없어 답변을 생성할 수 없습니다. 출력과 여유분을 줄이거나 서버 슬롯을 늘리세요." :
+          "실제 입력은 서버 한도로 제한됩니다."));
+      }
       if (server.models.length && !ready) warnings.push("서버의 모델 별칭과 다릅니다. 답변 생성 전에 외부 서버를 맞춰 주세요.");
     }
     if (ready && !server.context) warnings.push("서버 슬롯 크기를 확인할 수 없습니다. 답변 생성 전에 /props 응답을 확인하세요.");

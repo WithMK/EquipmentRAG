@@ -174,6 +174,7 @@
     pair(card, "로딩 횟수", num(info.load_count));
     pair(card, "배치 크기", num(info.batch_size));
     pair(card, "메모리 부족 발생", num(info.oom_count));
+    if (info.memory_unavailable) pair(card, "GPU 메모리", "조회 실패 · 장치를 확인하세요.");
     if (info.fallback) pair(card, "CPU 전환 사유", info.fallback);
   }
 
@@ -196,8 +197,9 @@
     model("embedding", "BGE-M3 · 임베딩", r.embedding);
     model("reranker", (names[r.current.name] || r.current.name) + " · 재정렬", r.reranker);
     meter("ram", "시스템 RAM", r.ram);
-    const device = [r.embedding, r.reranker].find(m => m?.total_mib);
-    meter("gpu", "GPU 메모리" + (info.gpu ? " · " + info.gpu.name : ""),
+    const device = [r.embedding, r.reranker].find(m => m?.total_mib && (!info.gpu || m.gpu_index === 0));
+    const board = info.gpu?.name || (device && "CUDA " + device.gpu_index);
+    meter("gpu", "GPU 메모리" + (board ? " · " + board : ""),
       info.gpu || (device && {total: device.total_mib, free: device.free_mib}));
     if (device) {
       pair($("gpu"), "RAG 프로세스 예약량", gib(device.reserved_mib));

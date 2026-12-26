@@ -84,7 +84,7 @@ class Management:
         self.job = {"busy": False}
         self.last_job = None
         self.preview = self.quality = None
-        self.profiles = Profiles(launcher.ROOT / "config/runtime.yaml", self.cfg)
+        self.profiles = Profiles(launcher.ROOT / "config/runtime.yaml", self.cfg, launcher.RUNTIME_YAML)
         # Keep one shared instance even before the first interactive search.
         self.reranker = LocalCrossEncoderReranker.shared(self.cfg)
 

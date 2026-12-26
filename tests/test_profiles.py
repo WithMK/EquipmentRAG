@@ -34,7 +34,7 @@ class ProfileTests(unittest.TestCase):
 
     def reload(self):
         launcher.configure(self.root)
-        self.manager = profiles.Profiles(self.path, launcher.CFG)
+        self.manager = profiles.Profiles(self.path, launcher.CFG, launcher.RUNTIME_YAML)
 
     def save(self, values, gpu=None):
         with patch("deploy.profiles.detect_gpu", return_value=gpu):
@@ -92,6 +92,30 @@ class ProfileTests(unittest.TestCase):
             self.save(profiles.PRESETS[12].settings())
         self.assertEqual(self.path.read_bytes(), before)
 
+    def test_empty_required_files_do_not_count_as_installed(self):
+        nano = self.manager.models["nano"]
+        (nano / "model.safetensors").write_bytes(b"")
+        self.assertFalse(self.manager.files()["nano"])
+        with self.assertRaisesRegex(ValueError, "리랭커"):
+            self.save(profiles.PRESETS[12].settings())
+        self.assertEqual(self.path.read_bytes(), launcher.RUNTIME_YAML)
+        (nano / "pytorch_model.bin").write_bytes(b"weights")
+        self.assertTrue(self.manager.files()["nano"])
+        (nano / "tokenizer.json").write_bytes(b"")
+        self.assertFalse(self.manager.files()["nano"])
+
+    def test_edit_between_configuration_and_management_startup_is_preserved(self):
+        external = launcher.RUNTIME_YAML.replace(b"32768", b"16384")
+        self.path.write_bytes(external)
+        manager = profiles.Profiles(self.path, launcher.CFG, launcher.RUNTIME_YAML)
+        with patch("deploy.profiles.detect_gpu", return_value=None), patch("deploy.profiles._get", return_value={}):
+            info = manager.describe()
+        self.assertEqual(info["current"]["context"], 32768)
+        self.assertTrue(info["stale"])
+        with self.assertRaisesRegex(ValueError, "변경"):
+            manager.save(dict(name="nano", device="cpu"), info["revision"], reranker_only=True)
+        self.assertEqual(self.path.read_bytes(), external)
+
     def test_limit_over_physical_capacity_is_rejected(self):
         before = self.path.read_bytes()
         with self.assertRaises(ValueError):
@@ -114,6 +138,17 @@ class ProfileTests(unittest.TestCase):
             self.save(values)
         self.assertTrue(self.path.read_bytes().endswith(b"# external"))
 
+    def test_legacy_profile_removes_limit_when_last_gpu_user_stops(self):
+        self.save(dict(profiles.PRESETS[12].settings(), embedding="cpu"))
+        for name, device, limit in [("nano", "cpu", 0), ("base", "cuda:0", profiles.DEFAULT_GPU_MIB),
+                                    ("off", "cuda:0", 0)]:
+            with self.subTest(name=name):
+                self.manager.save(dict(name=name, device=device), self.manager.snapshot[2], reranker_only=True)
+                self.reload()
+                self.assertEqual(self.manager.current["limit"], limit)
+                self.assertEqual(launcher.CFG.embedding.device, "cpu")
+                self.assertEqual(launcher.CFG.embedding.vram_limit_mib, limit or None)
+
     def test_cpu_roundtrip_and_mixed_device_budget(self):
         values = profiles.PRESETS[12].settings()
         self.save(dict(values, embedding="cpu", device="cpu", limit=0))
@@ -133,6 +168,18 @@ class ProfileTests(unittest.TestCase):
         self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
         self.assertIn("# 로컬 설정\r\n".encode(), raw)
         self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+
+    def test_ollama_rechecks_retained_tag_at_save_time(self):
+        self.setup_file("runtime")
+        values = profiles.PRESETS[12].settings(launcher.CFG.llm.model)
+        with patch("deploy.profiles._get", return_value={"models": [{"name": "other:4b"}]}):
+            with self.assertRaisesRegex(ValueError, "Ollama"):
+                self.save(values)
+        self.assertEqual(self.path.read_bytes(), launcher.RUNTIME_YAML)
+        # If the service is offline, a RAG-only edit may retain the existing tag.
+        with patch("deploy.profiles._get", return_value={}):
+            self.save(values)
+        self.assertEqual(load_config(self.path).llm.model, launcher.CFG.llm.model)
 
     def test_ollama_uses_installed_tags_and_own_context_only(self):
         self.setup_file("runtime")

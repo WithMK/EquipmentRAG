@@ -9,7 +9,7 @@ import tempfile
 
 import yaml
 
-from app.config import load_config
+from app.config import DEFAULT_GPU_MIB, load_config, parse_config
 
 
 @dataclass(frozen=True)
@@ -99,8 +99,15 @@ def available(path, profile):
     files = ["config.json", "tokenizer.json"]
     if profile == "base":
         files += ["modules.json", "1_LogitScore/config.json", "chat_template.jinja"]
-    return (all((path / name).is_file() for name in files)
-            and any((path / name).is_file() for name in ("model.safetensors", "pytorch_model.bin")))
+
+    def present(name):
+        try:
+            file = path / name
+            return file.is_file() and file.stat().st_size > 0
+        except OSError:
+            return False
+
+    return all(map(present, files)) and any(map(present, ("model.safetensors", "pytorch_model.bin")))
 
 
 def _settings(cfg, options):
@@ -110,6 +117,9 @@ def _settings(cfg, options):
     for key in ("embedding", "device"):
         if result[key] == "cuda":
             result[key] = "cuda:0"
+    if search.reranker in ("nano", "base") and result["device"].startswith("cuda") and not result["limit"]:
+        # A GPU-only reranker also uses this default when BGE runs on CPU.
+        result["limit"] = DEFAULT_GPU_MIB
     if llm.provider == "ollama":
         result.update(context=ollama_context(options))
     else:
@@ -211,19 +221,24 @@ def _patch(original, changes):
 class Profiles:
     """The launcher loop is the sole writer. Readers take an immutable snapshot."""
 
-    def __init__(self, path, cfg):
+    def __init__(self, path, cfg, raw):
         self.path, self.cfg = path, cfg
-        raw = path.read_bytes()
-        self.current = _settings(cfg, yaml.safe_load(raw)["launcher"])
+        parsed = yaml.safe_load(raw)
+        self.current = _settings(cfg, parsed["launcher"])
         self.snapshot = (raw, self.current, secrets.token_hex(12))
-        self.models = {name: load_config(path, reranker=name, resolve_generation=False).search.reranker_model_path
-                       for name in ("nano", "base")}
+        self.models = {
+            name: parse_config(parsed, path, reranker=name, resolve_generation=False).search.reranker_model_path
+            for name in ("nano", "base")
+        }
 
     def files(self):
         return {name: available(folder, name) for name, folder in self.models.items()}
 
     def _changed(self, raw):
-        return self.path.is_symlink() or not self.path.is_file() or self.path.read_bytes() != raw
+        try:
+            return self.path.is_symlink() or not self.path.is_file() or self.path.read_bytes() != raw
+        except OSError:
+            return True
 
     def describe(self):
         raw, saved, revision = self.snapshot
@@ -244,13 +259,21 @@ class Profiles:
             if settings["name"] not in ("nano", "base", "off") or settings["device"] not in ("cpu", "cuda:0"):
                 raise ValueError("지원하는 KURE 프로필을 선택하세요.")
             changes = dict(search=dict(reranker=settings["name"], reranker_device=settings["device"]))
+            if saved["embedding"] == "cpu":
+                # Legacy reranker-only requests can add or remove the last CUDA user.
+                gpu_ranker = settings["name"] != "off" and settings["device"] == "cuda:0"
+                limit = (saved["limit"] or DEFAULT_GPU_MIB) if gpu_ranker else 0
+                if limit != saved["limit"]:
+                    settings = dict(settings, limit=limit)
+                    changes["embedding"] = {"vram_limit_mib": limit or None}
         else:
             _validate(settings, provider)
             gpu = detect_gpu() if settings["limit"] else None
             if gpu and settings["limit"] > gpu["total"]:
                 raise ValueError("RAG 한도가 전체 VRAM보다 큽니다.")
-            if provider == "ollama" and settings["model"] != saved["model"]:
-                if settings["model"] not in server_info(provider)["models"]:
+            if provider == "ollama":
+                models = server_info(provider)["models"]
+                if settings["model"] not in models and (models or settings["model"] != saved["model"]):
                     raise ValueError("Ollama에 설치된 모델을 선택하세요.")
             changes = _changes(settings, provider, saved)
         name = settings["name"]

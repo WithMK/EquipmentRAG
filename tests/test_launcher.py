@@ -1,9 +1,10 @@
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from io import StringIO
 import json
+import os
 import shutil
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,6 +23,26 @@ class SharedLauncherTests(unittest.TestCase):
         self.path = self.root / 'config/runtime.yaml'
         shutil.copyfile(launcher.SOURCE / 'config/runtime.example.yaml', self.path)
         launcher.configure(self.root)
+
+    def test_missing_ollama_tag_still_starts_management_for_recovery(self):
+        with (
+            chdir(self.root),
+            patch.dict(sys.modules, {"msvcrt": Mock()}),
+            patch.dict(os.environ, {"LOCALAPPDATA": str(self.root)}),
+            patch.object(launcher.socket, "socket"),
+            patch.object(launcher.subprocess, "Popen") as spawn,
+            patch.object(launcher, "read_url", return_value={"models": [{"name": "other:4b"}]}),
+            patch.object(launcher, "run_server") as run,
+            self.assertLogs(level="WARNING") as logs,
+        ):
+            spawn.return_value.pid = 4242
+            spawn.return_value.poll.return_value = None
+            launcher.serve()
+        self.assertIn("Ollama model missing", " ".join(logs.output))
+        run.assert_called_once_with()
+        spawn.return_value.terminate.assert_called_once_with()
+        self.assertFalse((launcher.STATE / "ollama.pid").exists())
+        self.assertFalse((launcher.STATE / "service.pid").exists())
 
     def test_external_runtime_required(self):
         with self.assertRaises(ValueError):

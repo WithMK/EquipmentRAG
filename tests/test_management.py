@@ -210,7 +210,7 @@ class ManagementTests(unittest.TestCase):
         folder = self.root / "models/KURE-Reranker-nano"
         folder.mkdir(parents=True)
         for item in ("config.json", "model.safetensors", "tokenizer.json"):
-            (folder / item).touch()
+            (folder / item).write_bytes(b"fixture")
         self.job("profile", name="nano", device="cpu")
         resources = self.console.resources()
         self.assertEqual(resources["current"]["name"], "base")

@@ -328,6 +328,12 @@ def load_config(
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ConfigError(f"Unable to read configuration: {path}") from exc
 
+    return parse_config(parsed, path, resolve_generation=resolve_generation, reranker=reranker)
+
+
+def parse_config(parsed: Mapping[str, Any], path: Path, *, resolve_generation: bool = True,
+                 reranker: str | None = None) -> AppConfig:
+    """Validate one already-read YAML snapshot using the same path bindings as load_config."""
     if not isinstance(parsed, Mapping):
         raise ConfigError("Configuration root must be a mapping")
 
