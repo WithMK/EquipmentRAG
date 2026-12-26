@@ -10,13 +10,13 @@
     nano: "KURE Nano", base: "KURE Base", off: "사용 안 함", custom: "사용자 모델",
     configured: "현재 설정", lexical: "키워드", hybrid: "Hybrid", reranked: "재정렬",
     preview: "변경 확인", scan: "폴더 동기화", auto: "자동 색인", evaluate: "품질 평가",
-    upload: "문서 추가", profile: "모델 설정 저장", document: "문서 처리"
+    upload: "문서 추가", profile: "모델 설정 저장", vram: "실행 프로필 저장", document: "문서 처리"
   };
   const subtitles = {
     search: $("subtitle").textContent,
     docs: "문서를 등록하고 검색에 사용할 자료를 관리합니다.",
     index: "자동 감시 상태와 변경 예정 문서를 확인합니다.",
-    model: "BGE-M3와 재정렬 모델의 로딩 상태를 확인합니다.",
+    model: "GPU 용량에 맞춰 검색 모델과 LLM 설정을 관리합니다.",
     system: "메모리 사용량과 최근 답변의 토큰 사용량을 확인합니다.",
     quality: "같은 질문에 필요한 근거가 검색과 전달 과정에서 유지되는지 평가합니다."
   };
@@ -31,7 +31,8 @@
     return el;
   };
   const pageSize = 10;
-  let key, view = "search", index = 0, data, timer, waiting, loading = false, edited = false;
+  let key, view = "search", index = 0, data, timer, waiting, loading = false;
+  const profiles = createProfilePanel({$, names, text, num, gib, submit});
   let docSnapshot = "", reportId;
 
   function feedback(message, error = false) {
@@ -180,7 +181,7 @@
     const card = $(id);
     card.replaceChildren(text("h3", title));
     if (!info?.total) {
-      card.append(text("p", "현재 사용량을 확인할 수 없습니다. GPU는 모델이 CUDA에서 실행된 뒤 표시됩니다."));
+      card.append(text("p", "현재 사용량을 확인할 수 없습니다. 장치를 확인하세요."));
       return;
     }
     const bar = document.createElement("progress");
@@ -191,35 +192,20 @@
     pair(card, "사용 가능", gib(info.free));
   }
 
-  function resources(r) {
+  function resources(r, info) {
     model("embedding", "BGE-M3 · 임베딩", r.embedding);
     model("reranker", (names[r.current.name] || r.current.name) + " · 재정렬", r.reranker);
-    if (!edited) {
-      $("profile-name").value = r.saved.name;
-      $("device").value = r.saved.device;
-    }
-    for (const opt of $("profile-name").options) {
-      if (opt.value !== "off") {
-        opt.disabled = !r.available[opt.value];
-        opt.textContent = names[opt.value] + (opt.disabled ? " · 파일 미확인" : "");
-      }
-    }
-    const custom = r.current.name === "custom";
-    $("profile").hidden = custom;
-    const label = s => names[s.name] + (s.name === "off" ? "" : " · " + s.device);
-    $("saved").textContent = custom ? "사용자 지정 경로는 runtime.yaml에서 관리하세요." :
-      "현재 " + label(r.current) + "　/　다음 시작 " + label(r.saved);
     meter("ram", "시스템 RAM", r.ram);
     const device = [r.embedding, r.reranker].find(m => m?.total_mib);
-    meter("gpu", "GPU 메모리" + (device ? " · " + device.device : ""),
-      device && {total: device.total_mib, free: device.free_mib});
+    meter("gpu", "GPU 메모리" + (info.gpu ? " · " + info.gpu.name : ""),
+      info.gpu || (device && {total: device.total_mib, free: device.free_mib}));
     if (device) {
       pair($("gpu"), "RAG 프로세스 예약량", gib(device.reserved_mib));
       pair($("gpu"), "RAG 프로세스 한도", gib(device.effective_limit_mib));
     }
     const tokens = $("tokens");
     tokens.replaceChildren(text("h3", r.llm_name + " · 토큰"));
-    pair(tokens, "설정된 컨텍스트", num(r.llm?.context_tokens));
+    pair(tokens, "설정된 컨텍스트", num(info.current.context));
     pair(tokens, "출력 예산 / 여유분", num(r.llm?.output_tokens) + " / " + num(r.llm?.safety_tokens));
     pair(tokens, "최근 답변 입력 / 출력", num(r.usage?.prompt_tokens) + " / " + num(r.usage?.completion_tokens));
     if (!r.usage) tokens.append(text("p", "모델 서버가 토큰 사용량을 반환하면 여기에 표시됩니다."));
@@ -250,6 +236,7 @@
   }
 
   function busy(value) {
+    profiles.busy(value);
     document.querySelectorAll(".job").forEach(button => { button.disabled = value; });
   }
 
@@ -265,7 +252,7 @@
       const finished = data.last_job;
       if (finished && finished.id === waiting) {
         feedback(finished.error || names[finished.action] + " 완료", Boolean(finished.error));
-        if (finished.action === "profile") edited = false;
+        if (finished.action === "vram" && !finished.error) profiles.saved();
         waiting = null;
       } else if (requested && requested === waiting && job.id !== requested) {
         // Another management tab may already have completed a newer job between polls.
@@ -291,7 +278,11 @@
       documents();
       indexing();
       evaluation();
-      if (view === "model" || view === "system") resources(await api("resources"));
+      if (view === "model" || view === "system") {
+        const [r, info] = await Promise.all([api("resources"), api("profiles")]);
+        profiles.update(info);
+        resources(r, info);
+      }
     } catch (error) {
       feedback(error.message, true);
     } finally {
@@ -333,11 +324,6 @@
   document.querySelectorAll("[data-job]").forEach(b => b.onclick = () => {
     if (b.dataset.job !== "reindex" || confirm("활성 문서 전체를 재색인할까요? 문서 수에 따라 시간이 걸립니다.")) submit(b.dataset.job);
   });
-  $("profile").oninput = () => { edited = true; };
-  $("profile").onsubmit = event => {
-    event.preventDefault();
-    submit("profile", {name: $("profile-name").value, device: $("device").value});
-  };
   $("show-upload").onclick = () => {
     if (["work", "equipment", "reference"].includes($("area").value)) $("destination").value = $("area").value;
     $("upload").showModal();

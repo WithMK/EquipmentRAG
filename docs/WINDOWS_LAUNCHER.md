@@ -38,7 +38,7 @@ if (!(Test-Path config\runtime.yaml)) {
 
 ## 사용과 업데이트
 
-[Phase 7.6 관리 화면](LOCAL_UI.md)은 `deploy\Start.bat`으로 여는 탭에서 사용합니다. 별도 CLI 없이 문서 등록과 색인, 검색, 리랭커 설정, 메모리 확인과 평가를 할 수 있습니다. 리랭커 설정을 저장한 뒤에는 Stop.bat과 Start.bat을 차례로 실행합니다. `--no-browser`를 사용하면 관리 탭을 열지 않습니다.
+[관리 화면](LOCAL_UI.md)은 `deploy\Start.bat`으로 여는 탭에서 사용합니다. 별도 CLI 없이 문서 등록과 색인, 검색, 리랭커 설정, 메모리 확인과 평가를 할 수 있습니다. [VRAM 실행 프로필](PHASE77_VRAM.md)과 리랭커 설정을 저장한 뒤에는 Stop.bat과 Start.bat을 차례로 실행합니다. `--no-browser`를 사용하면 관리 탭을 열지 않습니다.
 
 - `deploy\Start.bat`은 웹 UI(기본 18765)를 시작합니다. Ollama 구성에서는 로컬 Ollama(11445)도 시작합니다. 같은 PC에서 공통 실행기 한 개만 사용합니다.
 - `documents` 바로 아래와 [세 분류 폴더](KNOWLEDGE_DOMAINS.md) `01_Work`, `02_Equipment`, `03_Reference`의 모든 하위 경로에서 MD, TXT, PDF, DOCX, XLSX, PPTX를 기본 15초 간격으로 확인합니다. [관리형 등록](MANAGED_INGESTION.md)의 10 MiB 제한을 적용합니다. 복사를 끝낸 파일을 넣으세요.

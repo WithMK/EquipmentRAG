@@ -1,5 +1,7 @@
 # EquipmentRAG
 
+[Phase 7.7 VRAM 실행 프로필](docs/PHASE77_VRAM.md)에서 8·12·16·24·32 GB별 권장값을 확인하고 **모델 관리**에서 실행 장치, 리랭커, RAG 메모리 한도와 LLM 컨텍스트를 설정합니다.
+
 [Phase 7.6 관리 화면](docs/LOCAL_UI.md)을 열려면 [Windows 실행 환경](docs/WINDOWS_LAUNCHER.md)을 준비한 뒤 `deploy\Start.bat`을 더블클릭하세요. 문서 등록부터 검색 품질 비교까지 브라우저에서 진행할 수 있습니다.
 
 [Phase 7.3 설비 식별자](docs/KNOWLEDGE_DOMAINS.md) · [7.4 검색 실패 진단](docs/PHASE7_QUALITY.md) · [7.5 자동 등록과 재색인](docs/WINDOWS_LAUNCHER.md)

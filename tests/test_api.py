@@ -137,6 +137,12 @@ class ApiApplicationTests(unittest.TestCase):
         assert html_asset is not None
         html = html_asset[1].decode("utf-8")
         script = script_asset[1].decode("utf-8")
+        for filename in ("manage.js", "profiles.js"):
+            asset = load_static_asset("/assets/" + filename)
+            self.assertIsNotNone(asset)
+            self.assertIn("/assets/" + filename, html)
+            self.assertNotIn(b"innerHTML", asset[1])
+            self.assertNotIn(b"https://", asset[1])
         self.assertIn("EquipmentRAG", html)
         self.assertIn('id="query-form"', html)
         self.assertNotIn("https://", html)
