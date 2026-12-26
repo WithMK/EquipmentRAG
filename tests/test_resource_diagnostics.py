@@ -36,8 +36,14 @@ class DiagnosticTests(unittest.TestCase):
         self.encode = Mock(return_value=SimpleNamespace(
             get_embedding_dimension=lambda: 3, encode=lambda texts, **kwargs: [[1., 0., 0.] for _ in texts]))
         self.cross = Mock(return_value=SimpleNamespace(predict=lambda pairs, **kwargs: [1.] * len(pairs)))
-        self.enterContext(patch.dict(sys.modules, {"sentence_transformers": SimpleNamespace(
-            SentenceTransformer=self.encode, CrossEncoder=self.cross)}))
+        # Restore this entry alone. A full sys.modules rollback unloads NumPy imports
+        # made by Chroma during the first test; its native extension cannot reload on Windows.
+        if "sentence_transformers" in sys.modules:
+            self.addCleanup(sys.modules.__setitem__, "sentence_transformers", sys.modules["sentence_transformers"])
+        else:
+            self.addCleanup(sys.modules.pop, "sentence_transformers", None)
+        sys.modules["sentence_transformers"] = SimpleNamespace(SentenceTransformer=self.encode,
+                                                              CrossEncoder=self.cross)
         self.enterContext(patch.object(diagnostics, "detect_gpu", return_value=None))
         self.encoder = LocalEmbeddingService.shared(self.cfg.embedding)
         self.ranker = LocalCrossEncoderReranker.shared(self.cfg)
