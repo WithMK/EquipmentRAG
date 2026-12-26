@@ -347,3 +347,13 @@ progress { accent-color: var(--green); width: 100%; display: block; height: 13px
 @media (max-width: 390px) {
   #presets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+#evaluate > label, #evaluate select { max-width: 100%; min-width: 0; }
+#report .diag-row .summary { margin: 10px 0; min-width: 0; padding: 16px; }
+#report .info-row > * { min-width: 0; }
+#report details { margin-top: 16px; font-size: 14px; }
+#report details summary { color: var(--green); font-weight: 700; }
+@media (max-width: 720px) {
+  #report .diag-row { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  #evaluate > label, #evaluate select, #evaluate .job { width: 100%; }
+}

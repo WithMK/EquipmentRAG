@@ -10,7 +10,7 @@
     nano: "KURE Nano", base: "KURE Base", off: "사용 안 함", custom: "사용자 모델",
     configured: "현재 설정", lexical: "키워드", hybrid: "Hybrid", reranked: "재정렬",
     preview: "변경 확인", scan: "폴더 동기화", auto: "자동 색인", evaluate: "품질 평가",
-    upload: "문서 추가", profile: "모델 설정 저장", vram: "실행 프로필 저장", document: "문서 처리"
+    diagnose: "실모델 진단", upload: "문서 추가", profile: "모델 설정 저장", vram: "실행 프로필 저장", document: "문서 처리"
   };
   const subtitles = {
     search: $("subtitle").textContent,
@@ -221,6 +221,10 @@
     report.replaceChildren();
     $("export").hidden = !q;
     if (!q) return;
+    if (q.mode === "diagnose") {
+      renderDiagnostics(report, q, {text, pair, pct, num, names, date});
+      return;
+    }
     report.append(text("p", date(q.finished) + (q.mode === "demo" ? " · 임시 문서와 키워드 색인 사용" : " · 현장 색인 사용")));
     for (const [mode, m] of Object.entries(q.summary.profiles)) {
       const block = text("div", "", "summary");
@@ -349,12 +353,18 @@
     reader.readAsDataURL(file);
   };
   $("mode").onchange = () => {
-    $("cases-field").hidden = $("mode").value === "demo";
+    const mode = $("mode").value;
+    for (const id of ["rounds-field", "answer-field", "diagnose-hint"]) $(id).hidden = mode !== "diagnose";
+    $("cases-field").hidden = mode === "demo" || mode === "diagnose";
     $("cases").required = !$("cases-field").hidden;
   };
   $("evaluate").onsubmit = async event => {
     event.preventDefault();
     const mode = $("mode").value, file = $("cases").files[0];
+    if (mode === "diagnose") {
+      await submit("diagnose", {rounds: Number($("rounds").value), with_llm: $("diagnose-answer").value === "on"});
+      return;
+    }
     if (mode !== "demo" && (!file?.size || file.size > 512 * 1024)) {
       feedback("최대 512 KiB의 JSONL 문항 파일을 선택하세요.", true);
       return;
@@ -367,7 +377,8 @@
     const file = new Blob([JSON.stringify(data.quality.summary, null, 2)], {type: "application/json"});
     const anchor = document.createElement("a");
     anchor.href = URL.createObjectURL(file);
-    anchor.download = "EquipmentRAG-quality-" + Date.now() + ".json";
+    const kind = data.quality.mode === "diagnose" ? "diagnostics" : "quality";
+    anchor.download = "EquipmentRAG-" + kind + "-" + Date.now() + ".json";
     anchor.click();
     setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
   };

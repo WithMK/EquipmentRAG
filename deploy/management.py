@@ -28,6 +28,7 @@ ACTIONS = {
     "document": ("id", "version", "operation"),
     "profiles": (), "vram": ("settings", "revision"),
     "profile": ("name", "device"), "evaluate": ("mode", "dataset"),
+    "diagnose": ("rounds", "with_llm"),
 }
 
 
@@ -137,7 +138,7 @@ class Management:
         file = self.local.STATE / "summary.json"
         summary = json.loads(file.read_text(encoding="utf8")) if file.exists() else {}
         job = self.job.copy()
-        if job.get("busy") and job["action"] != "evaluate":
+        if job.get("busy") and job["action"] not in ("evaluate", "diagnose"):
             remaining = sum(d["status"] in ("queued", "indexing") for d in docs)
             job["done"] = max(0, job["done"] - remaining)
         return dict(documents=docs, counts=dict(Counter(d["status"] for d in rows)),
@@ -200,9 +201,9 @@ class Management:
         if action == "vram":
             self.profiles.save(**data)
             return
-        if action == "evaluate":
+        if action in ("evaluate", "diagnose"):
             self.quality = None
-            self.quality = self._evaluate(**data)
+            self.quality = self._diagnose(**data) if action == "diagnose" else self._evaluate(**data)
             return
         self.preview = None
         if action == "upload":
@@ -268,6 +269,18 @@ class Management:
             time.sleep(.2)
         raise ValueError("문서 상태 확인을 중단했습니다.")
 
+    def _diagnose(self, rounds, with_llm):
+        from deploy.diagnostics import diagnose, remember
+
+        def progress(done, total):
+            if (self.local.STATE / "stop.request").exists():
+                raise ValueError("종료 요청으로 진단을 중단했습니다.")
+            self.progress(done, total)
+
+        summary, profiles = diagnose(self.cfg, rounds, with_llm, progress)
+        remember(self.local.STATE, summary)
+        return self._result("diagnose", summary, profiles)
+
     def _evaluate(self, mode, dataset):
         def progress(profile, done, total):
             if (self.local.STATE / "stop.request").exists():
@@ -293,6 +306,10 @@ class Management:
                 cases = Path(folder) / "cases.jsonl"
                 cases.write_text(dataset, encoding="utf-8")
                 report = run(self.cfg, cases, modes=modes, progress=progress)
+        return self._result(mode, share_report(report), report["profiles"])
+
+    @staticmethod
+    def _result(mode, summary, profiles):
         failures = [{"mode": name, "case": r["id"], "reasons": [GUIDANCE[s] for s in r["diagnostics"]]}
-                    for name, profile in report["profiles"].items() for r in profile["cases"] if r["reasons"]]
-        return dict(mode=mode, summary=share_report(report), failures=failures, finished=_now())
+                    for name, profile in profiles.items() for r in profile["cases"] if r["reasons"]]
+        return dict(mode=mode, summary=summary, failures=failures, finished=_now())
