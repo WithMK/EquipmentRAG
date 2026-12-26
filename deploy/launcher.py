@@ -1,5 +1,7 @@
 """Loopback Windows launcher. All mutable data belongs to an external runtime."""
 import base64
+from collections import Counter
+from dataclasses import dataclass
 import hashlib
 import json
 import logging
@@ -87,12 +89,16 @@ def watched_files():
     for directory, names, files in os.walk(DOCS, onerror=fail):
         root = Path(directory)
         names[:] = [name for name in names if (root != DOCS or name.casefold() in FOLDERS)
-                    and not name.startswith(".") and name.casefold() not in excluded
-                    and not (root / name).is_symlink() and not (root / name).is_junction()]
+                    and not name.startswith(".") and name.casefold() not in excluded]
+        for name in names:
+            if (root / name).is_symlink() or (root / name).is_junction():
+                raise ValueError(f"연결된 폴더를 확인하세요. {(root / name).relative_to(DOCS)}")
         for name in files:
             path = root / name
-            if (not name.startswith((".", "~$")) and not path.is_symlink() and path.is_file()
-                    and (path.suffix.lower() in EXTENSIONS or name.endswith(".metadata.yaml"))):
+            if (not name.startswith((".", "~$"))
+                    and (path.suffix.lower() in EXTENSIONS or name.casefold().endswith(".metadata.yaml"))):
+                if path.is_symlink() or not path.is_file():
+                    raise ValueError(f"파일 경로를 확인하세요. {path.relative_to(DOCS)}")
                 yield path
 
 
@@ -128,9 +134,115 @@ def watched_documents():
     return entries
 
 
-def scan(application, force=False):
-    from app.ingestion import MAX_FILE_BYTES
+def folder_stamp():
+    result = []
+    for path in watched_files():
+        stat = path.stat()
+        result.append((path.relative_to(DOCS).as_posix(), stat.st_size, stat.st_mtime_ns))
+    return sorted(result)
+
+
+def read_file(path):
+    from app.ingestion import MAX_FILE_BYTES, validate_file
+
+    if path.is_symlink() or not path.resolve(strict=True).is_relative_to(DOCS):
+        raise ValueError("연결된 문서는 등록할 수 없습니다.")
+    before = path.stat()
+    if not 0 < before.st_size <= MAX_FILE_BYTES:
+        raise ValueError("파일 크기는 1바이트~10 MiB여야 합니다.")
+    with path.open("rb") as stream:
+        content = stream.read(MAX_FILE_BYTES + 1)
+    if before.st_mtime_ns != path.stat().st_mtime_ns or len(content) != before.st_size:
+        raise ValueError("저장 중입니다. 다시 시도하세요.")
+    validate_file(path.name, content)
+    return content, hashlib.sha256(content).hexdigest()
+
+
+@dataclass(frozen=True)
+class Change:
+    action: str
+    name: str
+    old: dict | None
+    key: str = ""
+    metadata: dict | None = None
+    digest: str = ""
+
+
+def plan_changes(rows, force=False, reindex=False, *, resume=None):
+    """Compare content and effective metadata. Retain no file bytes in the plan."""
     from app.knowledge import document_metadata, managed_metadata
+    stamp = folder_stamp()
+    found = watched_documents()
+    items = {d.get("source_key") or d["filename"].casefold(): d for d in rows
+             if not d.get("source_key") or d["source_key"].startswith("watch:domains:")}
+    plan, errors = [], []
+    for key, (path, rel, metadata) in sorted(found.items(), key=lambda pair: pair[1][2].get("is_latest", True)):
+        old = items.get(key)
+        if old and old.get("manual_excluded") and old["id"] != resume:
+            op = "retry" if force and old["status"] == "failed" else "paused"
+            plan.append(Change(op, rel, old))
+            continue
+        try:
+            content, digest = read_file(path)
+            if metadata:
+                metadata = managed_metadata(document_metadata(metadata["domain"], rel, content, metadata))
+            if not old:
+                op = "add"
+            elif old["project"] != PROJECT or old["equipment"] != CFG.equipment.name:
+                raise ValueError("Document belongs to another project")
+            elif old["status"] in {"queued", "indexing"}:
+                op = "busy"
+            elif old["desired_state"] == "deleted":
+                if old["status"] != "deleted" or old.get("source_key"):
+                    raise ValueError("삭제한 문서의 등록 경로를 확인하세요.")
+                op = "add"
+            elif old["sha256"] != digest:
+                op = "update"
+            elif old.get("metadata", {}) != metadata:
+                op = "metadata"
+            elif old["desired_state"] == "excluded":
+                op = "restore"
+            elif old["status"] == "failed":
+                op = "retry" if force else "failed"
+            else:
+                op = "reindex" if reindex else "unchanged"
+            plan.append(Change(op, rel, old, key if metadata else "", metadata, digest))
+        except (OSError, ValueError) as exc:
+            errors.append(f"{rel} - {exc}")
+    for key, old in items.items():
+        if key in found or old["project"] != PROJECT or old["equipment"] != CFG.equipment.name:
+            continue
+        if old["status"] in {"queued", "indexing"}:
+            plan.append(Change("busy", old["filename"], old))
+        elif old["desired_state"] == "active":
+            plan.append(Change("exclude", old["filename"], old))
+        elif old["desired_state"] == "excluded" and old["status"] == "failed" and force:
+            plan.append(Change("retry", old["filename"], old))
+    if stamp != folder_stamp():
+        errors.append("확인 중 문서 또는 메타데이터가 변경됐습니다. 다시 시도하세요.")
+    return stamp, plan, errors
+
+
+def describe(plan):
+    return dict(planned=dict(Counter(c.action for c in plan)),
+                changes=[{"action": c.action, "file": c.name} for c in plan if c.action not in {"unchanged", "paused"}])
+
+
+def inspect_folder(preview, reindex=False):
+    from app.ingestion import IngestionStore
+    rows = IngestionStore.inventory(ROOT / "db/ingestion", ROUTE.rsplit("/", 1)[1])
+    if preview:
+        _, plan, errors = plan_changes(rows, force=True, reindex=reindex)
+        return dict(preview=True, **describe(plan), errors=errors)
+    failed = [d for d in rows if d["status"] == "failed"]
+    summary = STATE / "summary.json"
+    last = json.loads(summary.read_text(encoding="utf-8")) if summary.is_file() else {}
+    errors = [f"{d['filename']} - {d['error']}" for d in failed]
+    return dict(counts=dict(Counter(d["status"] for d in rows)), last_scan=last.get("observed_at"),
+                errors=list(dict.fromkeys(errors + last.get("errors", []))))
+
+
+def scan(application, force=False, reindex=False, *, target=None, progress=None):
 
     def api(path, data=None):
         return application.dispatch("GET" if data is None else "POST", ROUTE + path,
@@ -149,55 +261,67 @@ def scan(application, force=False):
                 raise RuntimeError("Index wait interrupted")
             time.sleep(0.5)
 
-    wait_idle()
-    items = {d.get("source_key") or d["filename"].casefold(): d for d in api("/documents")["documents"]
-             if not d.get("source_key") or d["source_key"].startswith("watch:domains:")}
-    found, errors = watched_documents(), []
-    submitted = 0
-    # Retire old editions before publishing a replacement.
-    for key, (path, rel, metadata) in sorted(found.items(), key=lambda pair: pair[1][2].get("is_latest", True)):
-        old = items.get(key)
-        try:
-            before = path.stat()
-            if not 0 < before.st_size <= MAX_FILE_BYTES:
-                raise ValueError("파일 크기는 1바이트~10 MiB여야 합니다.")
-            content = path.read_bytes()
-            if before.st_mtime_ns != path.stat().st_mtime_ns or len(content) != before.st_size:
-                raise ValueError("저장 중입니다. 다시 시도하세요.")
-            if old and (old["project"] != PROJECT or old["equipment"] != CFG.equipment.name):
-                raise ValueError("Document belongs to another project")
-            if metadata:
-                metadata = managed_metadata(document_metadata(metadata["domain"], rel, content, metadata))
-            if old and old["sha256"] == hashlib.sha256(content).hexdigest() and old.get("metadata", {}) == metadata:
-                if old["desired_state"] == "excluded":
-                    action(old, "restore")
-                    submitted += 1
-                    continue
-                if force and old["status"] == "failed":
-                    action(old, "retry")
-                    submitted += 1
-                continue
-            uploaded = api("/documents", {"filename": path.name, "project": PROJECT,
-                "source_key": key if metadata else "", "metadata": metadata,
-                "version": old["version"] if old else 0,
-                "content_base64": base64.b64encode(content).decode("ascii")})
-            if uploaded["desired_state"] == "excluded":
-                wait_idle()
-                action(uploaded, "restore")
-            submitted += 1
-        except Exception as exc:
-            errors.append(f"{rel} - {exc}")
-    for key, old in items.items():
-        if (key not in found and old["project"] == PROJECT and old["equipment"] == CFG.equipment.name
-                and old["desired_state"] == "active"):
-            action(old, "exclude")
-            submitted += 1
     report = wait_idle()
+    stamp, plan, errors = plan_changes(api("/documents")["documents"], force, reindex,
+                                       resume=target[0] if target else None)
+    if target:
+        # Restore only from the current file. An older copy in the journal may be stale.
+        plan = [c for c in plan if c.old and (c.old["id"], c.old["version"]) == target
+                and c.action not in {"exclude", "busy", "paused"}]
+        if not plan:
+            raise ValueError("원본 파일을 원래 위치에 넣고 목록을 새로고침하세요.")
+    report.update(describe(plan), submitted=0, errors=errors)
+    if errors:
+        return report
+    submitted = 0
+    total = sum(c.action not in {"unchanged", "failed", "busy", "paused"} for c in plan)
+    if progress:
+        progress(0, total)
+    # Publish changed editions before removing missing paths. A failed upload
+    # must not turn an incomplete copy or rename into an automatic exclusion.
+    for change in plan:
+        op, old = change.action, change.old
+        if op in {"unchanged", "failed", "busy", "paused", "exclude"}:
+            continue
+        try:
+            if op in {"restore", "retry", "reindex"}:
+                action(old, op)
+            else:
+                path = DOCS / change.name
+                content, digest = read_file(path)
+                if digest != change.digest:
+                    raise ValueError("등록 직전에 파일이 변경됐습니다.")
+                uploaded = api("/documents", dict(filename=path.name, project=PROJECT, source_key=change.key,
+                               metadata=change.metadata, version=old["version"] if old else 0,
+                               content_base64=base64.b64encode(content).decode("ascii")))
+                if uploaded["desired_state"] == "excluded":
+                    wait_idle()
+                    action(uploaded, "restore")
+            submitted += 1
+            if progress:
+                progress(submitted, total)
+        except Exception as exc:
+            errors.append(f"{change.name} - {exc}")
+    report = wait_idle()
+    removals = [c for c in plan if c.action == "exclude"]
+    removing = {c.old["id"] for c in removals}
+    blocked = removals and report["counts"]["failed"] and any(
+        d["status"] == "failed" and d["id"] not in removing for d in api("/documents")["documents"])
+    if removals and not errors and not blocked:
+        if stamp != folder_stamp():
+            errors.append("색인 중 폴더가 변경되어 검색 제외를 보류했습니다.")
+        else:
+            for change in removals:
+                action(change.old, "exclude")
+                submitted += 1
+                if progress:
+                    progress(submitted, total)
+            report = wait_idle()
     rows = api("/documents")["documents"]
     for d in rows:
         if d["status"] == "failed":
             errors.append(f"{d['filename']} - {d['error']}")
-    report.update(submitted=submitted, errors=errors)
+    report.update(describe(plan), submitted=submitted, errors=errors)
     return report
 
 
@@ -216,7 +340,9 @@ def run_server():
     application = ApiApplication(cfg, service_factory=service, ingestion_root=ROOT / "db/ingestion",
                                  ingestion_key=secrets.token_urlsafe(32),
                                  ingestion_indexer=IncrementalDocumentIndexer(cfg, embedding=embedding))
-    with EquipmentRagHttpServer(("127.0.0.1", PORT), application) as server:
+    from deploy.management import Management
+    console = Management(sys.modules[__name__], application)
+    with EquipmentRagHttpServer(("127.0.0.1", PORT), application, console=console) as server:
         application.ingestion.start()
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
@@ -224,13 +350,17 @@ def run_server():
             previous = None
             next_check = 0
             while not (STATE / "stop.request").exists():
+                if console.process():
+                    continue
                 requests = list(STATE.glob("index-*.request"))
                 if requests or time.monotonic() >= next_check:
                     try:
-                        stamp = sorted((p.relative_to(DOCS).as_posix(), p.stat().st_size, p.stat().st_mtime_ns)
-                                       for p in watched_files())
+                        stamp = folder_stamp()
                         if requests or stamp != previous:
-                            report = scan(application, bool(requests))
+                            reindex = any(req.name.startswith("index-all-") for req in requests)
+                            report = console.sync(bool(requests), reindex)
+                            if report is None:
+                                continue  # Leave Index.bat requests in place for the next tick.
                             previous = stamp if not report["errors"] else None
                         else:
                             continue
@@ -328,6 +458,19 @@ def main(command):
         return
     if command not in ("start", "index"):
         raise ValueError(command)
+    flags = {arg.lower() for arg in sys.argv[2:]} - {"--no-browser"}
+    if command == "index":
+        if not flags <= {"--preview", "--reindex"} and flags != {"--status"}:
+            raise ValueError("Index.bat [--preview] [--reindex] | [--status]")
+        if flags & {"--preview", "--status"}:
+            try:
+                report = inspect_folder("--preview" in flags, "--reindex" in flags)
+            except (ValueError, OSError, RuntimeError) as exc:
+                report = {"errors": [str(exc)]}
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            if report["errors"]:
+                raise SystemExit(1)
+            return
     if not online():
         print("EquipmentRAG 시작 중...", flush=True)
         with open("logs/server.log", "ab") as log:
@@ -344,10 +487,12 @@ def main(command):
     print(URL + "/ui/")
     if command == "start":
         if "--no-browser" not in sys.argv:
-            webbrowser.open(URL + "/ui/")
+            from deploy.management import launch_url
+            webbrowser.open(launch_url(URL, STATE))
         return
     print("문서 등록 및 자동 색인 확인 중...", flush=True)
-    req = STATE / ("index-" + secrets.token_hex(8) + ".request")
+    prefix = "index-all-" if "--reindex" in flags else "index-"
+    req = STATE / (prefix + secrets.token_hex(8) + ".request")
     reply = req.with_suffix(".json")
     req.touch()
     while not reply.exists():

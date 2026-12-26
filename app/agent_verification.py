@@ -6,10 +6,10 @@ import re
 import unicodedata
 
 from app.agent_context import Snapshot
-from app.evidence import COMPARISONS, context_issue, value_issue
+from app.evidence import COMPARISONS, context_issue, io_claim_supported, value_issue
 from app.knowledge import policy_warnings
 from app.operations import ApiRequestError
-from app.retrieval.terms import ALARM, alarms, exact_hit, exact_terms
+from app.retrieval.terms import ALARM, alarms, exact_hit, exact_terms, normalize_tags
 
 _CITE = re.compile(r"\[(?:([0-9a-f]{32})\.)?([SCD][1-9][0-9]*)\]")
 _REV = re.compile(r"(?<![A-Za-z0-9_])(?:(?:revision|rev\.?|개정|버전)[ \t]{0,8}[:=]?[ \t]{0,8}"
@@ -46,6 +46,7 @@ class Facts:
 def _facts(text):
     # Normalize print variants such as ㎜ and µm. Never rescale or round units.
     text = unicodedata.normalize("NFKC", text).replace("−", "-")
+    text = normalize_tags(text)
     codes = alarms(text)
     text = ALARM.sub(" ", text)
     revisions = {(m[1] or m[2]).casefold() for m in _REV.finditer(text)}
@@ -79,7 +80,7 @@ def _facts(text):
 
 def _source_text(source):
     method = source.method_name + "()" if source.method_name else ""
-    return " ".join((source.unit, source.class_name, method, source.manufacturer,
+    return " ".join((source.unit, source.section, source.subsection, source.class_name, method, source.manufacturer,
                      source.model_number, source.author, source.code))
 
 
@@ -188,6 +189,9 @@ def verify_answer(key: str, snapshot: Snapshot, answer: str) -> dict:
     for index, body, labels in claims:
         if len([part for part in _SPLIT.split(body) if part.strip()]) > 1:
             issues.append({"line": index, "code": "SPLIT_CLAIM"})
+            continue
+        if not io_claim_supported(snapshot.query, body, (cited[label] for label in labels)):
+            issues.append({"line": index, "code": "UNSUPPORTED_CLAIM"})
             continue
         claim = _facts(body)
         for label in labels:

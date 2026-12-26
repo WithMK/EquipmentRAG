@@ -45,7 +45,7 @@ class DomainIntegrationTests(unittest.TestCase):
             add("02_Equipment/Sequence_" + version,
                 f"PreAlign 4분할 제품 4개 동시 공급, Table로 1개씩 이송. 시퀀스 개정 변경 {count}\n"
                 "PreHeating 삭제 진공 감지 실패 E-731 반영", "document_id: seq\ndocument_status: " + status + "\n")
-        add("02_Equipment/Motor", "형번: TK-A12\n설비 장착된 모터 사양",
+        add("02_Equipment/Motor", "유닛: AX12\n형번: TK-A12\n설비 장착된 모터 사양",
             "revision: r3\ndocument_status: active\n")
         for model in ("TK-A12", "TK-A12-P"):
             add("03_Reference/" + model, f"제조사: 모의\n형번: {model}\n모터 정격 토크 자료",
@@ -159,6 +159,22 @@ read_access:
                 self.assertNotIn("draft", str(data))
                 self.assertNotIn("old", str(data))
                 self.assertNotIn("01_Work", str(data))
+        self.llm.chat.assert_not_called()
+
+    def test_scoped_axis_installation_and_manual_on_both_backends(self):
+        for mode in ("semantic", "hybrid"):
+            self.app = self.make(replace(self.secure, search=replace(self.secure.search, mode=mode)))
+            with self.subTest(mode=mode):
+                model = self.search("ax12 모터 형번", source_type="document", top_k=4)
+                self.assertEqual([s["unit"] for s in model["sources"]], ["AX12"])
+                rating = self.search("AX-12 정격 토크", top_k=4)
+                self.assertEqual([s["domain"] for s in rating["sources"]], ["equipment", "reference"])
+                self.assertEqual({s["model_number"] for s in rating["sources"]}, {"TK-A12"})
+                self.assertFalse(rating["policy"]["warnings"])
+                filtered = self.search("AX12 정격 토크", filters={"document": {"domain": "equipment"}})
+                self.assertEqual(filtered["policy"]["warnings"], ["MATCHING_REFERENCE_MISSING"])
+                self.assertEqual([s["domain"] for s in filtered["sources"]], ["equipment"])
+                self.assertNotIn("TK-A12-P", str(rating))
         self.llm.chat.assert_not_called()
 
     def test_filter_metadata_and_replay_across_both_backends(self):

@@ -2,8 +2,8 @@
 
 import re
 
-from app.knowledge import policy_warnings
-from app.retrieval.terms import ALARM, alarms, query_terms, words
+from app.knowledge import part_axes, policy_warnings, requested_models
+from app.retrieval.terms import ALARM, axes, io_tags, normalize_tags, query_terms, signal_ids, words
 
 HOLDS = {
     "deployment_unconfirmed": "배포 빌드와 코드의 대응 관계를 확인할 수 없습니다. 색인한 소스를 참고하세요.",
@@ -34,20 +34,28 @@ _VALUE = re.compile(
 COMPARISONS = {"초과": ">", "이상": ">=", "미만": "<", "이하": "<=", "≥": ">=", "≤": "<="}
 
 
-def alarm_hits(question, sources):
-    requested = alarms(question)
+def source_signals(source, text=None):
+    body = source.code if text is None else text
+    return signal_ids(" ".join((source.unit, source.model_number, body)))
+
+
+def signal_hits(question, sources):
+    requested = signal_ids(question)
     if not requested:
         return sources
-    relevant = tuple(s for s in sources if requested & alarms(s.code + " " + s.model_number))
-    if requested - set().union(*(alarms(s.code + " " + s.model_number) for s in relevant)):
-        return ()
-    return relevant
+    missing, relevant = requested.copy(), []
+    for source in sources:
+        found = source_signals(source)
+        if requested & found:
+            relevant.append(source)
+            missing.difference_update(found)
+    return () if missing else tuple(relevant)
 
 
 def supporting_hits(question, sources):
     """For protected free text require a shared term, allowing Korean particles."""
-    if alarms(question):
-        return alarm_hits(question, sources)
+    if signal_ids(question):
+        return signal_hits(question, sources)
     terms = query_terms(question)
     return tuple(s for s in sources if terms & words(" ".join(
         (s.code, s.file_name, s.class_name, s.method_name, s.section, s.unit, s.model_number, s.manufacturer, s.author)
@@ -55,9 +63,39 @@ def supporting_hits(question, sources):
 
 
 def _values(text):
-    for match in _VALUE.finditer(ALARM.sub("", text)):
+    for match in _VALUE.finditer(ALARM.sub("", normalize_tags(text))):
         op = match["before"] or match["after"]
         yield match["number"], match["unit"], COMPARISONS.get(op, op)
+
+
+_STATE = re.compile(r"(?<![A-Za-z0-9_])(?:ON|OFF|TRUE|FALSE)(?![A-Za-z0-9_])", re.ASCII | re.I)
+
+
+def io_claim_supported(question, claim, sources):
+    """Bind a state or limit to the requested tag in one row, even if the reply omits the tag."""
+    requested = io_tags(question)
+    named = io_tags(claim)
+    if requested and named - requested:
+        return False
+    tags = named or requested
+    if not tags:
+        return True
+    states = {s.upper() for s in _STATE.findall(claim)}
+    values = set(_values(claim))
+    if not states and not values:
+        return True
+    if len(tags) != 1:
+        return False
+    for source in sources:
+        unit = io_tags(source.unit) if not io_tags(source.code) else set()
+        for row in re.split(r"[\n;，]|,(?![0-9])", source.code):
+            if (io_tags(row) | unit) != tags:
+                continue
+            if states and states != {s.upper() for s in _STATE.findall(row)}:
+                continue
+            if values <= set(_values(row)):
+                return True
+    return False
 
 
 def value_issue(value, supported):
@@ -111,7 +149,7 @@ def answer_issue(content, finish, sources, *, strict=False, question="", build="
         return "length"
     if finish not in ("stop", "eos") or not content.strip():
         return "incomplete"
-    by_id = {s.source_id: s.code + " " + s.model_number for s in sources}
+    by_id = {s.source_id: " ".join((s.unit, s.code, s.model_number)) for s in sources}
     if (len(by_id) != len(sources) or _SUSPECT.search(_CITATION.sub("", content))
             or re.search(r"\[\s*[SCD][^]\n]*[0-9]", _CITATION.sub("", content))):
         return "invalid_citation"
@@ -125,7 +163,7 @@ def answer_issue(content, finish, sources, *, strict=False, question="", build="
         warnings = policy_warnings(text, cited, build, commit)
         if warnings:
             return warnings[0].lower()
-    if alarms(question) - set().union(*(alarms(by_id[key]) for key in ids)):
+    if signal_ids(question) - set().union(*(signal_ids(by_id[key]) for key in ids)):
         return "unsupported_claim"
     if not _CITATION.sub("", content).strip():
         return "missing_citation"
@@ -137,7 +175,15 @@ def answer_issue(content, finish, sources, *, strict=False, question="", build="
         if strict and not refs:
             return "missing_citation"
         evidence = [by_id[key] for key in refs]
-        if alarms(claim) - set().union(*(alarms(text) for text in evidence)):
+        if part_axes(question):
+            if axes(claim) - axes(question):
+                return "unsupported_claim"
+            bound = {s.model_number.upper() for s in cited if s.source_id in refs and s.model_number}
+            if requested_models(claim) - bound:
+                return "unsupported_claim"
+        if not io_claim_supported(question, claim, (s for s in cited if s.source_id in refs)):
+            return "unsupported_claim"
+        if signal_ids(claim) - set().union(*(signal_ids(text) for text in evidence)):
             return "unsupported_claim"
         # Compare the unit and boundary together, without converting values.
         values = {entry for text in evidence for entry in _values(text)}

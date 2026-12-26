@@ -32,8 +32,10 @@ jobs:
           python -m unittest discover -s tests -p test_agent_verification.py -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m unittest discover -s tests -p test_mcp_server.py -v
+      - run: python -m unittest discover -s tests -p test_axis_lookup.py -v
       - run: python -m unittest discover -s tests -p test_ingestion.py -v
       - run: python -m unittest discover -s tests -p test_launcher.py -v
+      - run: python -m unittest discover -s tests -p test_management.py -v
       - run: python -m unittest discover -s tests -p test_knowledge.py -v
       - run: python -m unittest discover -s tests -p test_quality.py -v
       - run: python -m unittest discover -s tests -p "test_resource*.py" -v

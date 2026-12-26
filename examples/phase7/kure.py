@@ -9,13 +9,13 @@ from app import generations
 from app.config import load_config
 from app.embedding.embedding_service import LocalEmbeddingService
 from app.quality_run import run
-from examples.phase7.demo import CASES, populate
+from examples.phase7.demo import CASES, IDENTIFIERS, populate
 
 
-def check(profile, *, require_gpu=False):
+def check(profile, *, require_gpu=False, identifiers=False):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / "trial"
-        lab = load_config(populate(root))
+        lab = load_config(populate(root, identifiers=identifiers))
         # Use only model/search settings. Never open the site's indexes or documents.
         search = replace(profile.search, mode="hybrid", lexical_backend="sqlite_fts5",
                          lexical_path=lab.search.lexical_path)
@@ -24,7 +24,8 @@ def check(profile, *, require_gpu=False):
         embedding = LocalEmbeddingService.shared(cfg.embedding)
         seal = generations.build(cfg, embedding=embedding)
         generations.switch(cfg, seal["id"])
-        report = run(generations.active_config(cfg), CASES, modes=("hybrid", "reranked"))
+        report = run(generations.active_config(cfg), IDENTIFIERS if identifiers else CASES,
+                     modes=("hybrid", "reranked"))
         profiles = report["profiles"]
         ranked = profiles["reranked"]
         failures = [name for name, result in profiles.items() if result["metrics"]["failed_ids"]]
@@ -37,7 +38,7 @@ def check(profile, *, require_gpu=False):
                 failures.append(f"{key}_gpu")
         for result in profiles.values():
             del result["cases"]
-        return {"profiles": profiles, "failed_checks": failures}
+        return {"profiles": profiles, "rerank_comparison": report["rerank_comparison"], "failed_checks": failures}
 
 
 if __name__ == "__main__":
@@ -45,10 +46,11 @@ if __name__ == "__main__":
     parser.add_argument("--config", default="config/qwen27b-32k.example.yaml")
     parser.add_argument("--reranker", choices=("base", "nano"))
     parser.add_argument("--require-gpu", action="store_true")
+    parser.add_argument("--identifiers", action="store_true")
     args = parser.parse_args()
     config = load_config(args.config, resolve_generation=False, reranker=args.reranker)
     if config.search.reranker not in ("base", "nano") or not config.search.reranker_weight:
         parser.error("Choose a KURE profile with positive reranker_weight")
-    result = check(config, require_gpu=args.require_gpu)
+    result = check(config, require_gpu=args.require_gpu, identifiers=args.identifiers)
     print(json.dumps(result, indent=2))
     raise SystemExit(int(bool(result["failed_checks"])))

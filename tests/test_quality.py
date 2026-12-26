@@ -91,8 +91,39 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(compressed["cases"][0]["selected"], 1)
         self.assertEqual(compressed["cases"][0]["lost"], [1])
         self.assertEqual(compressed["metrics"]["retention"], 0)
+        self.assertEqual(compressed["cases"][0]["loss_reasons"], {"1": "compression"})
         diff = compare(compressed["cases"], uncompressed["cases"])
         self.assertIn("retained", diff["improvements"]["drop"])
+
+    def test_diagnostic_stages_and_limits(self):
+        self.write(self.examples[1])
+        for budget, stage in ((Budget(max_chars=1), "character_limit"),
+                              (Budget(max_sources=1), "source_limit"), (Budget(max_tokens=1), "token_limit")):
+            profile = self.execute(budget=budget)
+            self.assertEqual(profile["metrics"]["diagnostics"][stage], 1)
+            self.assertIn(stage, profile["cases"][0]["loss_reasons"].values())
+        status, data = self.cli("--max-tokens", "300", "--details", "--require-all")
+        self.assertEqual(status, 1)
+        self.assertEqual(data["profiles"]["lexical"]["metrics"]["diagnostics"]["token_limit"], 5)
+
+    def test_overlapping_outputs_never_write_a_private_report_to_the_share_path(self):
+        status, _ = self.cli("--output", str(self.output), "--share-output", str(self.output))
+        self.assertEqual(status, 2)
+        self.assertFalse(self.output.exists())
+
+    def test_share_output_excludes_identifiers_and_free_text(self):
+        self.write(dict(id="SECRET_CASE_123", query="E-7310", expected=[{"domain": "code"}]))
+        status, printed = self.cli("--dataset", str(self.data), "--share-output", str(self.output), "--require-all")
+        self.assertEqual(status, 1)
+        raw = self.output.read_text(encoding="utf8")
+        self.assertEqual(printed, json.loads(raw))
+        for key in ("SECRET_CASE_123", "E-7310", "sha256", "generation", "failed_ids", str(self.root), "search"):
+            self.assertNotIn(key, raw)
+        summary = printed["profiles"]["lexical"]
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["diagnostics"]["no_candidates"], 1)
+        self.assertEqual(self.cli("--share-output", str(self.output))[0], 2)
+        self.assertEqual(self.output.read_text(encoding="utf8"), raw)
 
     def test_table_and_slow_run_gate(self):
         with patch.object(sys, "argv", ["equipment-rag", "quality", "--config",
@@ -123,6 +154,7 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(row["forbidden"], [1])
         self.assertEqual(row["selected"], 1)
         self.assertIn("forbidden_source", row["reasons"])
+        self.assertEqual(set(row["diagnostics"]), {"target_absent", "forbidden_source"})
 
     def test_invalid_dataset_or_flags(self):
         for changes in ({"status": "PASS"}, {"expected": []}, {"status": "NO_EVIDENCE"},

@@ -1,4 +1,9 @@
+from contextlib import redirect_stdout
+from io import StringIO
+import json
 import shutil
+import sys
+from unittest.mock import patch
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,6 +30,109 @@ class SharedLauncherTests(unittest.TestCase):
             './db/chroma', '../outside'), encoding='utf8')
         with self.assertRaises(ValueError):
             launcher.configure(self.root)
+
+    def managed(self):
+        index = IncrementalDocumentIndexer(launcher.CFG, embedding=FakeEmbedding(), vector_store=FakeStore())
+        api = ApiApplication(launcher.CFG, ingestion_root=self.root / 'db/ingestion',
+                             ingestion_key='x' * 32, ingestion_indexer=index)
+        api.ingestion.start()
+        self.addCleanup(api.ingestion.close)
+        return api
+
+    def inspect(self, *flags):
+        with patch.object(sys, 'argv', ['launcher.py', 'index', '--no-browser', *flags]), \
+                patch.object(launcher, 'online', side_effect=AssertionError('unexpected network')), \
+                patch.object(launcher.subprocess, 'Popen', side_effect=AssertionError('unexpected server')), \
+                redirect_stdout(StringIO()) as output:
+            launcher.main('index')
+        return json.loads(output.getvalue())
+
+    def test_preview_read_only_and_metadata_updates(self):
+        path = self.root / 'documents/02_Equipment/axis.md'
+        path.parent.mkdir()
+        path.write_text('유닛: AX12\n형번: TK-A12\nprivate-body', encoding='utf8')
+        meta = Path(str(path) + '.metadata.yaml')
+        meta.write_text('revision: r1\ndocument_status: active\n')
+        first = self.inspect('--preview')
+        self.assertEqual(first['planned'], {'add': 1})
+        self.assertNotIn('private-body', str(first))
+        self.assertEqual(self.inspect('--status')['counts'], {})
+        self.assertFalse((self.root / 'db/ingestion/ingestion.db').exists())
+        api = self.managed()
+        self.assertEqual(launcher.scan(api)['planned'], first['planned'])
+        db = self.root / 'db/ingestion/ingestion.db'
+        previous = db.read_bytes()
+        self.assertEqual(self.inspect('--status')['counts'], {'ready': 1})
+        self.assertEqual(self.inspect('--preview')['planned'], {'unchanged': 1})
+        self.assertEqual(self.inspect('--preview', '--reindex')['planned'], {'reindex': 1})
+        meta.write_text('revision: r2\ndocument_status: active\n')
+        self.assertEqual(self.inspect('--preview')['planned'], {'metadata': 1})
+        self.assertEqual(db.read_bytes(), previous)
+        self.assertEqual(launcher.scan(api)['submitted'], 1)
+        self.assertEqual(api.ingestion.store.list('station')[0]['metadata']['revision'], 'r2')
+        self.assertEqual(launcher.scan(api, force=True, reindex=True)['submitted'], 1)
+        self.assertEqual(launcher.scan(api)['submitted'], 0)
+        path.unlink()
+        self.assertEqual(self.inspect('--preview')['planned'], {'exclude': 1})
+        self.assertEqual(launcher.scan(api)['counts']['excluded'], 1)
+        path.write_text('유닛: AX12\n형번: TK-A12\nprivate-body', encoding='utf8')
+        self.assertEqual(self.inspect('--preview')['planned'], {'restore': 1})
+        self.assertEqual(launcher.scan(api)['counts']['ready'], 1)
+        path.write_text('new text', encoding='utf8')
+        self.assertEqual(self.inspect('--preview')['planned'], {'update': 1})
+
+    def test_invalid_or_unstable_replacement_keeps_existing_document(self):
+        api = self.managed()
+        file = self.root / 'documents/old.md'
+        file.write_text('original')
+        self.assertEqual(launcher.scan(api)['counts']['ready'], 1)
+        file.unlink()
+        new = self.root / 'documents/new.docx'
+        new.write_bytes(b'incomplete')
+        for report in (launcher.inspect_folder(True), launcher.scan(api)):
+            self.assertTrue(report['errors'])
+            self.assertEqual(report.get('submitted', 0), 0)
+        new.unlink()
+        new = self.root / 'documents/new.md'
+        new.write_text('saved')
+        with patch.object(launcher, 'folder_stamp', side_effect=[['before'], ['after']]):
+            self.assertTrue(launcher.scan(api)['errors'])
+        with patch.object(launcher, 'read_file', side_effect=[(b'saved', 'one'), (b'edited', 'two')]):
+            self.assertTrue(launcher.scan(api)['errors'])
+        self.assertEqual(self.inspect('--status')['counts'], {'ready': 1})
+        self.assertEqual(launcher.scan(api)['submitted'], 2)
+        self.assertEqual(self.inspect('--status')['counts'], {'ready': 1, 'excluded': 1})
+
+    def test_retry_failed_replacement_before_exclusion(self):
+        api = self.managed()
+        file = self.root / 'documents/A.md'
+        file.write_text('working')
+        self.assertEqual(launcher.scan(api)['submitted'], 1)
+        file.rename(file.with_name('B.md'))
+        with patch.object(api.ingestion.indexer, 'prepare_records', side_effect=ValueError('offline')), \
+                self.assertLogs(level='ERROR'):
+            failed = launcher.scan(api)
+        self.assertEqual(failed['counts']['ready'], 1)
+        self.assertEqual(failed['counts']['failed'], 1)
+        self.assertEqual(launcher.scan(api)['submitted'], 0)
+        self.assertEqual(self.inspect('--preview')['planned'], {'retry': 1, 'exclude': 1})
+        self.assertEqual(launcher.scan(api, force=True)['submitted'], 2)
+        self.assertEqual(self.inspect('--status')['counts'], {'ready': 1, 'excluded': 1})
+
+    def test_failed_new_file_can_still_be_removed(self):
+        api = self.managed()
+        file = self.root / 'documents/failed.md'
+        file.write_text('broken')
+        with patch.object(api.ingestion.indexer, 'prepare_records', return_value=[]), self.assertLogs(level='ERROR'):
+            self.assertTrue(launcher.scan(api)['errors'])
+        file.unlink()
+        self.assertEqual(launcher.scan(api)['counts']['excluded'], 1)
+
+    def test_unknown_index_flag_cannot_start_server(self):
+        with patch.object(sys, 'argv', ['launcher.py', 'index', '--preveiw']), \
+                patch.object(launcher, 'online', side_effect=AssertionError('unexpected server')), \
+                self.assertRaises(ValueError):
+            launcher.main('index')
 
     def test_managed_lifecycle(self):
         cfg = launcher.CFG

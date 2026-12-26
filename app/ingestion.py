@@ -41,23 +41,14 @@ def _text(value, name, limit=200):
     return value.strip()
 
 
-def validate_upload(payload):
-    if not isinstance(payload, dict) or set(payload) - {'filename', 'content_base64', 'project', 'equipment', 'version', 'source_key', 'metadata'}:
-        raise IngestionError('Invalid upload fields')
-    filename = _text(payload.get('filename'), 'filename', 180)
+def validate_file(filename, content):
+    filename = _text(filename, 'filename', 180)
     if re.search(r'[\\/:*?"<>|]', filename) or filename.endswith(('.', ' ')) or filename.startswith('.'):
         raise IngestionError('filename must be a plain file name')
     if filename.split('.')[0].upper() in {'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(10)), *(f'LPT{i}' for i in range(10))}:
         raise IngestionError('Reserved file name')
     if Path(filename).suffix.lower() not in EXTENSIONS:
         raise IngestionError('Supported formats: MD, TXT, PDF, DOCX, PPTX, XLSX')
-    encoded = payload.get('content_base64')
-    if not isinstance(encoded, str) or len(encoded) > MAX_BODY_BYTES:
-        raise IngestionError('File exceeds 10 MiB', 413)
-    try:
-        content = base64.b64decode(encoded, validate=True)
-    except (ValueError, binascii.Error) as exc:
-        raise IngestionError('Invalid base64 content') from exc
     if not content or len(content) > MAX_FILE_BYTES:
         raise IngestionError('File must contain 1 byte to 10 MiB', 413)
     if Path(filename).suffix.lower() in {'.docx', '.pptx', '.xlsx'}:
@@ -68,6 +59,20 @@ def validate_upload(payload):
                     raise IngestionError('Expanded Office document is too large', 413)
         except zipfile.BadZipFile as exc:
             raise IngestionError('Invalid Office document') from exc
+    return filename
+
+
+def validate_upload(payload):
+    if not isinstance(payload, dict) or set(payload) - {'filename', 'content_base64', 'project', 'equipment', 'version', 'source_key', 'metadata'}:
+        raise IngestionError('Invalid upload fields')
+    encoded = payload.get('content_base64')
+    if not isinstance(encoded, str) or len(encoded) > MAX_BODY_BYTES:
+        raise IngestionError('File exceeds 10 MiB', 413)
+    try:
+        content = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise IngestionError('Invalid base64 content') from exc
+    filename = validate_file(payload.get('filename'), content)
     version = payload.get('version', 0)
     if type(version) is not int or version < 0:
         raise IngestionError('Invalid version')
@@ -103,10 +108,27 @@ class IngestionStore:
             raise IngestionError('Invalid namespace')
         return value
 
+    @classmethod
+    def inventory(cls, root, namespace):
+        """Inspect existing registration metadata, without migrations or reading content blobs."""
+        cls.namespace(namespace)
+        path = (Path(root) / 'ingestion.db').resolve()
+        if not path.is_file():
+            return []
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
+            if db.execute('PRAGMA user_version').fetchone()[0] not in (1, 2):
+                raise IngestionError('Unsupported ingestion schema')
+            return cls._rows(db, namespace)
+
+    @classmethod
+    def _rows(cls, db, namespace):
+        rows = db.execute('SELECT data FROM documents WHERE namespace=? ORDER BY rowid DESC', (namespace,))
+        return [cls.public(json.loads(row[0])) for row in rows]
+
     def list(self, namespace):
         self.namespace(namespace)
         with closing(self.connect()) as db:
-            return [self.public(json.loads(row[0])) for row in db.execute('SELECT data FROM documents WHERE namespace=? ORDER BY rowid DESC', (namespace,))]
+            return self._rows(db, namespace)
 
     @staticmethod
     def public(data):
@@ -176,11 +198,13 @@ class IngestionStore:
                         sha256=digest, size=len(content), status='queued', error='', version=(old['version'] + 1 if old else 1),
                         chunks=0, indexed_sha256=old['indexed_sha256'] if old else '', updated_at=_now(),
                         chunk_ids=old['chunk_ids'] if old else [], pending_ids=old['pending_ids'] if old else [])
+            if old and old.get("manual_excluded") and desired == "excluded":
+                data["manual_excluded"] = True
             db.execute('INSERT OR REPLACE INTO documents VALUES(?,?,?,?)', (identity, namespace, json.dumps(data), content))
             self.event(db, data, 'upload')
         return self.public(data)
 
-    def action(self, namespace, identity, version, action):
+    def action(self, namespace, identity, version, action, *, manual=False):
         self.namespace(namespace)
         if action not in {'exclude', 'restore', 'delete', 'reindex'}:
             raise IngestionError('Unknown document action')
@@ -201,6 +225,10 @@ class IngestionStore:
             desired = {'exclude':'excluded', 'delete':'deleted'}.get(action, 'active')
             data.update(desired_state=desired, operation=action if action in {'exclude', 'delete'} else 'index',
                         status='queued', error='', version=data['version'] + 1, updated_at=_now())
+            if action == "exclude" and manual:
+                data["manual_excluded"] = True
+            elif action == "restore":
+                data.pop("manual_excluded", None)
             if desired != 'active':
                 # Block the affected API search scope immediately, until removal completes.
                 data['pending_ids'] = sorted(set(data['pending_ids']) | set(data['chunk_ids']))

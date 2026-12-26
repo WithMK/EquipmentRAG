@@ -1,0 +1,12 @@
+{"id":"i01","query":"AX12 모터 형번","source_type":"document","top_k":1,"expected":[{"unit":"AX12","revision":"v2.9","model_number":"TK-A12"}],"forbidden":[{"unit":"AX120"},{"revision":"v2.8"},{"revision":"v3.0"}]}
+{"id":"i02","query":"ax-12 모터 정격 토크는?","source_type":"document","expected":[{"unit":"AX12","domain":"equipment"},{"domain":"reference","model_number":"TK-A12","contains":"3 Nm"}],"forbidden":[{"model_number":"TK-A12-P"}]}
+{"id":"i03","query":"AX_120 모터 정격 토크","source_type":"document","expected":[{"unit":"AX120","model_number":"TK-A12-P"},{"domain":"reference","model_number":"TK-A12-P","contains":"8 Nm"}],"forbidden":[{"model_number":"TK-A12"}]}
+{"id":"i04","query":"AX99 모터 형번","source_type":"document","status":"NO_EVIDENCE","warnings":["INSTALLED_MODEL_UNCONFIRMED"]}
+{"id":"i05","query":"AX12 모터 TK-A12-P 정격 토크","source_type":"document","status":"NO_EVIDENCE","warnings":["INSTALLED_MODEL_UNCONFIRMED"]}
+{"id":"i06","query":"AX18 모터 토크","source_type":"document","expected":[{"unit":"AX18","domain":"equipment"}],"warnings":["MATCHING_REFERENCE_MISSING"]}
+{"id":"i07","query":"DI-12 진공 신호","source_type":"document","expected":[{"document_id":"input","contains":"DI_12"}],"forbidden":[{"document_id":"output"},{"document_id":"near"},{"document_id":"padded"}]}
+{"id":"i08","query":"do_12 출력","source_type":"document","expected":[{"document_id":"output","contains":"DO12"}],"forbidden":[{"document_id":"input"}]}
+{"id":"i09","query":"DI012의 입력","source_type":"document","expected":[{"document_id":"padded"}],"forbidden":[{"document_id":"input"}]}
+{"id":"i10","query":"DI12와 DO-12 비교","source_type":"document","expected":[{"document_id":"input"},{"document_id":"output"}],"forbidden":[{"document_id":"near"}]}
+{"id":"i11","query":"DI121 신호","source_type":"document","status":"NO_EVIDENCE"}
+{"id":"i12","query":"ALM-204 조치","source_type":"document","expected":[{"document_id":"alarm","contains":"ALM_204"}],"forbidden":[{"document_id":"nearalarm"}]}

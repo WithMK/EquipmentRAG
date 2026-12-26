@@ -21,7 +21,7 @@ from app.evaluation import EvaluationError, contains_text, dataset_digest, searc
 from app.llm.base import ChatMessage, LlmError
 from app.llm.factory import create_llm_client
 from app.llm.llama_client import TokenBudgetExceeded
-from app.quality import _hits, compare, load_cases, score, summarize
+from app.quality import GUIDANCE, _hits, compare, diagnose, load_cases, score, summarize
 from app.rag_service import RagService
 from app.retrieval.document_retriever import DocumentRetriever
 from app.retrieval.reranker import LocalCrossEncoderReranker
@@ -54,7 +54,8 @@ class _MeasuredApp(ApiApplication):
 
     def _select_context(self, query, sources, budget, **options):
         self.candidates = sources
-        return super()._select_context(query, sources, budget, **options)
+        self.drops = {}
+        return super()._select_context(query, sources, budget, drop_reasons=self.drops, **options)
 
 
 def _profile(config, mode):
@@ -168,7 +169,7 @@ def _answer(app, auth, client, case, data, answer_tokens):
                 usage=asdict(response.usage) if response.usage else None)
 
 
-def _run_profile(config, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding):
+def _run_profile(config, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding, progress=None):
     rows = []
     with ExitStack() as stack:
         app = _application(config, mode, stack, embedding)
@@ -183,12 +184,15 @@ def _run_profile(config, mode, cases, auth, budget, top_k, answer_tokens, warmup
                 warmed.add(case.source_type)
             started = perf_counter()
             result = app.dispatch("POST", "/v1/context", request, auth)[1]
-            row = score(case, app.candidates, result, (perf_counter() - started) * 1000, k)
+            row = score(case, app.candidates, result, (perf_counter() - started) * 1000, k, app.drops)
             if client and case.status == "SUCCESS" and not case.warnings:
                 row["answer"] = _answer(app, auth, client, case, result, answer_tokens)
                 if not row["answer"]["passed"]:
                     row["reasons"].append("answer_failed")
+            row["diagnostics"] = diagnose(row)
             rows.append(row)
+            if progress:
+                progress(mode, len(rows), len(cases))
     settings = search_settings(config)
     if mode == "lexical":
         settings.update(mode="lexical", exact_match_enabled=False)
@@ -219,7 +223,7 @@ def _previous(path, report, modes, cases, top_k):
 
 
 def run(config, path, *, modes=("configured",), budget=Budget(), top_k=5, reader_env=None,
-        answers=False, warmup=False, baseline=None, answer_tokens=None):
+        answers=False, warmup=False, baseline=None, answer_tokens=None, progress=None):
     if answer_tokens is not None and (not answers or type(answer_tokens) is not int or answer_tokens < 1):
         raise EvaluationError("Positive --answer-tokens requires --answers")
     if answers:
@@ -248,7 +252,7 @@ def run(config, path, *, modes=("configured",), budget=Budget(), top_k=5, reader
     embedding = LocalEmbeddingService.shared(config.embedding)
     reranker = LocalCrossEncoderReranker.shared(config)
     for mode, cfg in profiles.items():
-        profile = _run_profile(cfg, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding)
+        profile = _run_profile(cfg, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding, progress)
         if (embedding.is_loaded and mode != "lexical"
                 and (config.embedding.vram_limit_mib or cfg.search.reranker_model_path)):
             profile["embedding"] = embedding.resource_status()
@@ -260,7 +264,35 @@ def run(config, path, *, modes=("configured",), budget=Budget(), top_k=5, reader
             except (TypeError, ValueError, KeyError) as exc:
                 raise EvaluationError("Invalid baseline case data") from exc
         report["profiles"][mode] = profile
+    if {"hybrid", "reranked"} <= profiles.keys():
+        report["rerank_comparison"] = compare(report["profiles"]["hybrid"]["cases"],
+                                               report["profiles"]["reranked"]["cases"])
     return report
+
+
+def share_report(report):
+    """Build a new aggregate allowlist. Never forward names, hashes, errors or case details."""
+    shared = {"format": "equipment-quality-summary-v1", "profiles": {}}
+    keys = ("cases", "positive_cases", "hold_cases", "answer_cases", "hit_at_1", "hit_at_k",
+            "recall_at_k", "context_recall", "retention", "answer_pass_rate", "hold_pass_rate",
+            "expected", "retrieved", "retained", "forbidden_cases", "p95_context_ms", "mean_context_tokens")
+    for mode in MODES:
+        if mode not in report["profiles"]:
+            continue
+        profile = report["profiles"][mode]
+        metrics = profile["metrics"]
+        row = {k: metrics[k] for k in keys if type(metrics[k]) in (int, float, type(None))}
+        row["failed"] = len(metrics["failed_ids"])
+        counts = metrics["diagnostics"]
+        row["diagnostics"] = {k: counts[k] for k in GUIDANCE if type(counts.get(k)) is int}
+        if "comparison" in profile:
+            row["regressed"] = len(profile["comparison"]["regressions"])
+        shared["profiles"][mode] = row
+    if "rerank_comparison" in report:
+        shared["rerank_comparison"] = {k: len(report["rerank_comparison"][k])
+                                       for k in ("regressions", "improvements")}
+    shared["failed_gates"] = len(report.get("failed_gates", []))
+    return shared
 
 
 def add_arguments(parser):
@@ -284,6 +316,7 @@ def add_arguments(parser):
         parser.add_argument("--min-" + metric, type=float)
     parser.add_argument("--max-p95-ms", type=float)
     parser.add_argument("--output", help="New JSON report, including per-case metrics without source text")
+    parser.add_argument("--share-output", help="New aggregate JSON without case IDs, paths, settings or hashes")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--details", action="store_true", help="Also print per-case metrics")
     output.add_argument("--table", action="store_true", help="Print a compact Markdown comparison table")
@@ -291,6 +324,9 @@ def add_arguments(parser):
 
 
 def command(args):
+    if (args.output and args.share_output
+            and Path(args.output).expanduser().resolve() == Path(args.share_output).expanduser().resolve()):
+        raise EvaluationError("Use different paths for the local and aggregate reports")
     minimums = {k[4:]: v for k, v in vars(args).items() if k.startswith("min_") and v is not None}
     if any(not 0 <= v <= 1 for v in minimums.values()):
         raise EvaluationError("Minimum rates must be between 0 and 1")
@@ -321,6 +357,12 @@ def command(args):
     report["failed_gates"] = failed
     if args.output:
         save_baseline(config, Path(args.output), report)
+    if args.share_output:
+        shared = share_report(report)
+        save_baseline(config, Path(args.share_output), shared)
+        if not args.details and not args.table:
+            print(json.dumps(shared, ensure_ascii=False, indent=2))
+            return int(bool(failed))
     if not args.details:
         for profile in report["profiles"].values():
             del profile["cases"]
@@ -350,6 +392,13 @@ def format_table(report):
                            ("regressed", profile.get("comparison", {}).get("regressions", {}))):
             if ids:
                 lines.append(f"\n{mode} {label} " + json.dumps(list(ids), ensure_ascii=False))
+        for stage, count in sorted(profile["metrics"]["diagnostics"].items()):
+            lines.append(f"\n{mode} {stage} ({count})  {GUIDANCE[stage]}")
+    if "rerank_comparison" in report:
+        for key in ("regressions", "improvements"):
+            ids = list(report["rerank_comparison"][key])
+            if ids:
+                lines.append(f"\nHybrid → Reranked {key} " + json.dumps(ids, ensure_ascii=False))
     if report["failed_gates"]:
         lines.append("\nFailed gates " + ", ".join(report["failed_gates"]))
     return "\n".join(lines)
