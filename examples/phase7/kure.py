@@ -1,5 +1,6 @@
 """Run real local weights on the disposable Phase 7 fixture. No production DB or LLM."""
 import argparse
+from contextlib import contextmanager
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -12,7 +13,9 @@ from app.quality_run import run
 from examples.phase7.demo import CASES, IDENTIFIERS, populate
 
 
-def check(profile, *, require_gpu=False, identifiers=False):
+@contextmanager
+def trial(profile, *, identifiers=False):
+    """Build a disposable generation once. Keep the shared encoder alive until readers close."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / "trial"
         lab = load_config(populate(root, identifiers=identifiers))
@@ -24,8 +27,12 @@ def check(profile, *, require_gpu=False, identifiers=False):
         embedding = LocalEmbeddingService.shared(cfg.embedding)
         seal = generations.build(cfg, embedding=embedding)
         generations.switch(cfg, seal["id"])
-        report = run(generations.active_config(cfg), IDENTIFIERS if identifiers else CASES,
-                     modes=("hybrid", "reranked"))
+        yield generations.active_config(cfg)
+
+
+def check(profile, *, require_gpu=False, identifiers=False):
+    with trial(profile, identifiers=identifiers) as cfg:
+        report = run(cfg, IDENTIFIERS if identifiers else CASES, modes=("hybrid", "reranked"))
         profiles = report["profiles"]
         ranked = profiles["reranked"]
         failures = [name for name, result in profiles.items() if result["metrics"]["failed_ids"]]

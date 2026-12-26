@@ -80,7 +80,7 @@ def _close_reader(reader):
         reader._vector_store.close()
 
 
-def _application(config, mode, stack, embedding):
+def _application(config, mode, stack, embedding, reranker=None):
     search = config.search
     store = None
     if search.mode == "hybrid" and search.lexical_backend == "sqlite_fts5":
@@ -97,7 +97,7 @@ def _application(config, mode, stack, embedding):
                     readers[source] = reader(cfg, embedding=embedding)
                     stack.callback(_close_reader, readers[source])
                 args[source + "_search"] = readers[source]
-        return service(cfg, source_type=kind, lexical_store=store, **args)
+        return service(cfg, source_type=kind, lexical_store=store, reranker=reranker, **args)
 
     return _MeasuredApp(config, service_factory=factory)
 
@@ -169,11 +169,16 @@ def _answer(app, auth, client, case, data, answer_tokens):
                 usage=asdict(response.usage) if response.usage else None)
 
 
-def _run_profile(config, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding, progress=None):
+def _run_profile(config, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding, progress=None,
+                 instrument=None):
     rows = []
     with ExitStack() as stack:
-        app = _application(config, mode, stack, embedding)
         client = create_llm_client(config.llm) if answer_tokens else None
+        reranker = None
+        if instrument:
+            # Only decorate this evaluation's readers. The live services remain shared and unmodified.
+            embedding, reranker, client = instrument(mode, embedding, LocalCrossEncoderReranker.shared(config), client)
+        app = _application(config, mode, stack, embedding, reranker)
         warmed = set()
         for case in cases:
             k = case.top_k or top_k
@@ -223,7 +228,7 @@ def _previous(path, report, modes, cases, top_k):
 
 
 def run(config, path, *, modes=("configured",), budget=Budget(), top_k=5, reader_env=None,
-        answers=False, warmup=False, baseline=None, answer_tokens=None, progress=None):
+        answers=False, warmup=False, baseline=None, answer_tokens=None, progress=None, instrument=None):
     if answer_tokens is not None and (not answers or type(answer_tokens) is not int or answer_tokens < 1):
         raise EvaluationError("Positive --answer-tokens requires --answers")
     if answers:
@@ -252,7 +257,8 @@ def run(config, path, *, modes=("configured",), budget=Budget(), top_k=5, reader
     embedding = LocalEmbeddingService.shared(config.embedding)
     reranker = LocalCrossEncoderReranker.shared(config)
     for mode, cfg in profiles.items():
-        profile = _run_profile(cfg, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding, progress)
+        profile = _run_profile(cfg, mode, cases, auth, budget, top_k, answer_tokens, warmup, embedding, progress,
+                               instrument)
         if (embedding.is_loaded and mode != "lexical"
                 and (config.embedding.vram_limit_mib or cfg.search.reranker_model_path)):
             profile["embedding"] = embedding.resource_status()

@@ -8,6 +8,7 @@
     <title>EquipmentRAG · Local Knowledge Console</title>
     <link rel="stylesheet" href="/assets/styles.css">
     <script src="/assets/profiles.js" defer></script>
+    <script src="/assets/diagnostics.js" defer></script>
     <script src="/assets/manage.js" defer></script>
     <script src="/assets/app.js" defer></script>
   </head>
@@ -272,12 +273,15 @@
         <section id="quality" class="page" hidden>
           <article class="box">
             <h3>검색 품질 시험</h3>
-            <p>모의 시험은 임시 문서로 동작합니다. 현장 시험에서는 현재 색인과 직접 선택한 JSONL 문항을 사용합니다.</p>
+            <p>모의 시험과 실모델 진단은 임시 문서를 사용합니다. 현장 시험은 현재 색인과 선택한 JSONL 문항을 사용합니다.</p>
             <form id="evaluate" class="actions">
-              <label>평가 방식<select id="mode"><option value="demo">모의 식별자 12문항 · 키워드 검색</option><option value="configured">현장 문항 · 현재 검색 설정</option><option value="compare">현장 문항 · Hybrid와 재정렬 비교</option></select></label>
+              <label>평가 방식<select id="mode"><option value="demo">모의 식별자 12문항 · 키워드 검색</option><option value="diagnose">실모델 진단 · BGE-M3 + KURE</option><option value="configured">현장 문항 · 현재 검색 설정</option><option value="compare">현장 문항 · Hybrid와 재정렬 비교</option></select></label>
               <label id="cases-field" hidden>평가 문항 · 최대 100줄<input id="cases" type="file" accept=".jsonl"></label>
+              <label id="rounds-field" hidden>반복 횟수<select id="rounds"><option value="1">1회 · 빠른 확인</option><option value="3" selected>3회 · 기본</option><option value="5">5회 · 반복 시험</option></select></label>
+              <label id="answer-field" hidden>LLM 답변 검증<select id="diagnose-answer"><option value="off">사용 안 함</option><option value="on">AX12 형번과 인용 1건</option></select></label>
               <button type="submit" class="primary job">평가 실행</button>
             </form>
+            <p id="diagnose-hint" hidden>현재 실행 중인 프로필로 식별자 12문항을 Hybrid와 KURE 재정렬에서 각각 시험합니다. 모델을 로드하면 메모리를 계속 사용합니다. 모델 변경 후에는 먼저 실행기를 재시작하세요.</p>
           </article>
           <article class="box">
             <div class="toolbar"><h3>최근 평가 결과</h3><button id="export" hidden>공유용 집계 저장</button></div>
