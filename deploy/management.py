@@ -178,7 +178,7 @@ class Management:
     def status(self):
         rows = self._rows()
         fields = ("id", "version", "filename", "size", "status", "updated_at", "chunks", "error",
-                  "desired_state", "manual_excluded")
+                  "desired_state", "manual_excluded", "index_consistent", "blocks_search")
         docs = [dict({k: d[k] for k in fields if k in d}, domain=d.get("metadata", {}).get("domain", ""),
                      revision=d.get("metadata", {}).get("revision", ""),
                      document_status=d.get("metadata", {}).get("document_status", "")) for d in rows]

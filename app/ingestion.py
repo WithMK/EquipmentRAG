@@ -131,8 +131,19 @@ class IngestionStore:
             return self._rows(db, namespace)
 
     @staticmethod
-    def public(data):
-        return {k: v for k, v in data.items() if k not in {'chunk_ids', 'pending_ids'}}
+    def _blocks_search(data):
+        return bool(data['pending_ids'] or (
+            data.get('metadata') and data['chunk_ids'] and data['status'] in {'queued', 'indexing', 'failed'}
+        ))
+
+    @classmethod
+    def public(cls, data):
+        result = {k: v for k, v in data.items() if k not in {'chunk_ids', 'pending_ids'}}
+        # Also correct old journals that reset chunks before preparation succeeded.
+        result['chunks'] = len(data['chunk_ids'])
+        result['index_consistent'] = not data['pending_ids']
+        result['blocks_search'] = cls._blocks_search(data)
+        return result
 
     def summary(self, namespace):
         documents = self.list(namespace)
@@ -144,6 +155,7 @@ class IngestionStore:
         return dict(namespace=namespace, observed_at=_now(), scope='managed_documents',
                     counts=counts, registered=len(documents) - counts['deleted'],
                     needs_indexing=len(required), chunks=sum(item['chunks'] for item in documents),
+                    inconsistent_documents=sum(not item['index_consistent'] for item in documents),
                     folder_scan_included=False)
 
     def search_blocked(self, filters):
@@ -151,9 +163,7 @@ class IngestionStore:
         with closing(self.connect()) as db:
             for row in db.execute('SELECT data FROM documents'):
                 data = json.loads(row[0])
-                if not data['pending_ids'] and not (
-                    data.get('metadata') and data['chunk_ids'] and data['status'] in {'queued', 'indexing', 'failed'}
-                ):
+                if not self._blocks_search(data):
                     continue
                 if any(getattr(filters, key, None) and getattr(filters, key) != data[key] for key in ('project', 'equipment')):
                     continue
@@ -196,7 +206,7 @@ class IngestionStore:
                         metadata=metadata,
                         source_key=source_key, desired_state=desired, operation='index' if desired == 'active' else 'exclude',
                         sha256=digest, size=len(content), status='queued', error='', version=(old['version'] + 1 if old else 1),
-                        chunks=0, indexed_sha256=old['indexed_sha256'] if old else '', updated_at=_now(),
+                        chunks=len(old['chunk_ids']) if old else 0, indexed_sha256=old['indexed_sha256'] if old else '', updated_at=_now(),
                         chunk_ids=old['chunk_ids'] if old else [], pending_ids=old['pending_ids'] if old else [])
             if old and old.get("manual_excluded") and desired == "excluded":
                 data["manual_excluded"] = True

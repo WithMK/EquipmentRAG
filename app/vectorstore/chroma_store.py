@@ -145,11 +145,13 @@ class PersistentChromaStore:
     def __init__(
         self,
         config: ChromaConfig,
-        expected_dimension: int,
+        expected_dimension: int | None,
         *,
         metadata_type: type[MetadataCodec] = ChunkMetadata,
     ) -> None:
-        if (
+        # None opens an existing collection for maintenance without loading a
+        # model. It must never create a collection with an invented dimension.
+        if expected_dimension is not None and (
             isinstance(expected_dimension, bool)
             or not isinstance(expected_dimension, int)
             or expected_dimension <= 0
@@ -157,6 +159,7 @@ class PersistentChromaStore:
             raise VectorStoreError("expected_dimension must be a positive integer")
         self._config = config
         self._expected_dimension = expected_dimension
+        self._maintenance_only = expected_dimension is None
         self._metadata_type = metadata_type
         self._client: Any | None = None
         self._collection: Any | None = None
@@ -167,7 +170,7 @@ class PersistentChromaStore:
         return self._collection is not None
 
     @property
-    def expected_dimension(self) -> int:
+    def expected_dimension(self) -> int | None:
         return self._expected_dimension
 
     def open(self) -> None:
@@ -185,22 +188,31 @@ class PersistentChromaStore:
                     "ChromaDB is not installed; install requirements.txt first"
                 ) from exc
 
+            if self._maintenance_only and not (self._config.path / "chroma.sqlite3").is_file():
+                raise VectorStoreError("Existing ChromaDB storage is missing")
             try:
-                self._config.path.mkdir(parents=True, exist_ok=True)
+                if not self._maintenance_only:
+                    self._config.path.mkdir(parents=True, exist_ok=True)
                 client = chromadb.PersistentClient(
                     path=str(self._config.path),
                     settings=Settings(anonymized_telemetry=False),
                 )
-                collection = client.get_or_create_collection(
-                    name=self._config.collection_name,
-                    configuration={"hnsw": {"space": "cosine"}},
-                    metadata={
-                        "application": "EquipmentRAG",
-                        "distance_space": "cosine",
-                        "embedding_dimension": self._expected_dimension,
-                    },
-                    embedding_function=None,
-                )
+                self._client = client
+                if self._maintenance_only:
+                    collection = client.get_collection(
+                        name=self._config.collection_name, embedding_function=None,
+                    )
+                else:
+                    collection = client.get_or_create_collection(
+                        name=self._config.collection_name,
+                        configuration={"hnsw": {"space": "cosine"}},
+                        metadata={
+                            "application": "EquipmentRAG",
+                            "distance_space": "cosine",
+                            "embedding_dimension": self._expected_dimension,
+                        },
+                        embedding_function=None,
+                    )
             except Exception as exc:
                 raise VectorStoreError(
                     f"Unable to open ChromaDB collection '{self._config.collection_name}'"
@@ -208,6 +220,10 @@ class PersistentChromaStore:
 
             collection_metadata = collection.metadata or {}
             stored_dimension = collection_metadata.get("embedding_dimension")
+            if type(stored_dimension) is not int or stored_dimension <= 0:
+                raise VectorStoreError("Collection has no valid embedding dimension metadata")
+            if self._expected_dimension is None:
+                self._expected_dimension = stored_dimension
             if stored_dimension != self._expected_dimension:
                 # Retain the client so controlled shutdown code can release its
                 # Windows file handles even though the collection is rejected.
@@ -244,6 +260,8 @@ class PersistentChromaStore:
             raise VectorStoreError("Unable to count ChromaDB records") from exc
 
     def upsert(self, records: Sequence[VectorRecord]) -> int:
+        if self._maintenance_only:
+            raise VectorStoreError("Maintenance store cannot write embeddings; supply the configured model dimension")
         validated = self._validate_records(records)
         collection = self._get_collection()
         try:
@@ -285,6 +303,8 @@ class PersistentChromaStore:
         where: Mapping[str, Any] | None = None,
         where_document: Mapping[str, Any] | None = None,
     ) -> list[SearchResult]:
+        if self._maintenance_only:
+            raise VectorStoreError("Maintenance store cannot query embeddings; supply the configured model dimension")
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
             raise VectorStoreError("top_k must be a positive integer")
         embedding = self._validate_embedding(query_embedding)

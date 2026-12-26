@@ -163,6 +163,24 @@ class ManagementTests(unittest.TestCase):
         self.assertGreater(len(self.embed.calls), before)
         self.assertEqual(self.console.sync()["submitted"], 0)
 
+    def test_partial_replacement_shows_confirmed_count_and_search_block_until_retry(self):
+        first = self.upload()["documents"][0]
+        (self.root / "documents/02_Equipment/모터.md").write_text("replacement")
+        with patch.object(self.store, "upsert", side_effect=RuntimeError("injected write failure")):
+            with self.assertLogs(level="ERROR"):
+                self.console.sync(True, True)
+        failed = self.console.status()["documents"][0]
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["chunks"], first["chunks"])
+        self.assertFalse(failed["index_consistent"])
+        self.assertTrue(failed["blocks_search"])
+        self.assertNotIn("pending_ids", failed)
+        status = self.job("document", id=failed["id"], version=failed["version"], operation="retry")
+        ready = status["documents"][0]
+        self.assertEqual(ready["status"], "ready")
+        self.assertTrue(ready["index_consistent"])
+        self.assertFalse(ready["blocks_search"])
+
     def test_upload_limits_and_no_overwrite(self):
         self.upload("good")
         self.upload("bad", expect_error=True)

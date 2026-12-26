@@ -48,6 +48,8 @@ class IngestionTests(unittest.TestCase):
         doc["metadata"]["document_status"] = "active"
         second = self.store.submit("alpha", {**doc, "version": first["version"]})
         self.assertEqual(second["id"], first["id"])
+        self.assertTrue(second["index_consistent"])
+        self.assertTrue(second["blocks_search"])
         self.assertTrue(self.store.search_blocked(DocumentSearchFilters()))
         self.worker.process_one()
         self.assertFalse(self.store.search_blocked(DocumentSearchFilters()))
@@ -117,6 +119,29 @@ class IngestionTests(unittest.TestCase):
         self.worker.process_one()
         self.assertEqual(self.store.list('alpha')[0]['status'], 'ready')
 
+    def test_failed_replacement_reports_last_confirmed_chunks(self):
+        self.store.submit('alpha', payload('old content ' * 100))
+        self.worker.process_one()
+        count = len(self.vector.records)
+        self.assertGreater(count, 1)
+        queued = self.store.submit('alpha', payload('changed', version=1))
+        self.assertEqual(queued['chunks'], count)
+        self.embedding.fail = True
+        with self.assertLogs(level='ERROR'):
+            self.worker.process_one()
+        self.assertEqual(self.store.summary('alpha')['chunks'], count)
+        self.assertEqual(self.store.summary('alpha')['needs_indexing'], 1)
+        self.assertTrue(self.store.list('alpha')[0]['index_consistent'])
+        self.assertFalse(self.store.list('alpha')[0]['blocks_search'])
+        # Simulate a failed replacement persisted before this fix.
+        with closing(self.store.connect()) as db, db:
+            db.execute("UPDATE documents SET data=json_set(data,'$.chunks',0)")
+        self.assertEqual(IngestionStore.inventory(self.store.root, 'alpha')[0]['chunks'], count)
+        self.embedding.fail = False
+        self.store.retry('alpha', queued['id'], queued['version'])
+        self.worker.process_one()
+        self.assertEqual(self.store.summary('alpha')['chunks'], 1)
+
     def test_partial_index_failure_journal_converges_on_shorter_replacement(self):
         original = self.fts.upsert
         def fail_after_write(records):
@@ -127,6 +152,8 @@ class IngestionTests(unittest.TestCase):
         with self.assertLogs(level='ERROR'):
             self.worker.process_one()
         self.assertGreater(len(self.vector.records), 1)
+        self.assertFalse(self.store.list('alpha')[0]['index_consistent'])
+        self.assertEqual(self.store.summary('alpha')['inconsistent_documents'], 1)
         self.assertTrue(self.store.search_blocked(DocumentSearchFilters(project='alpha')))
         self.assertFalse(self.store.search_blocked(DocumentSearchFilters(project='beta')))
         app = ApiApplication(self.config, service_factory=lambda *_: _FakeService())
@@ -140,6 +167,8 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(len(self.vector.records), 1)
         self.assertEqual(self.fts.count(), 1)
         self.assertEqual(self.fts.search('longcontent', 5), [])
+        self.assertTrue(self.store.list('alpha')[0]['index_consistent'])
+        self.assertEqual(self.store.summary('alpha')['inconsistent_documents'], 0)
         self.assertFalse(self.store.search_blocked(DocumentSearchFilters(project='alpha')))
 
     def test_restart_recovers_interrupted_and_releases_windows_handles(self):

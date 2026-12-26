@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -148,9 +149,17 @@ class IncrementalDocumentIndexer:
         check_write(self._config, "document", DocumentIndexerError)
         if not owned_ids:
             return
-        for store in (self._get_vector_store(), self._get_lexical_store()):
-            if store is not None:
+        lexical = self._get_lexical_store()
+        if self._vector_store is not None:
+            self._vector_store.delete_by_ids(owned_ids)
+        else:
+            # Keep this short-lived client separate from the writer, which
+            # must validate the model dimension on its first real upsert.
+            config = ChromaConfig(self._config.chromadb.path, self._document.collection_name)
+            with closing(PersistentChromaStore(config, None, metadata_type=DocumentChunkMetadata)) as store:
                 store.delete_by_ids(owned_ids)
+        if lexical is not None:
+            lexical.delete_by_ids(owned_ids)
 
     def run(self, *, dry_run: bool = False, full_reindex: bool = False) -> IndexReport:
         if not dry_run:

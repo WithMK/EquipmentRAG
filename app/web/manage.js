@@ -115,6 +115,7 @@
       name.append(file);
       const statusCell = text("td", "");
       statusCell.append(text("span", names[d.status] || d.status, "pill " + d.status));
+      if (d.blocks_search) statusCell.append(text("small", "해당 범위 검색 일시 중단", "issue"));
       if (d.error) statusCell.append(text("small", d.error, "issue"));
       const actions = text("td", "");
       let choices = [];
@@ -132,7 +133,10 @@
         actions.append(button);
       }
       if (d.status === "excluded" && !d.manual_excluded) actions.append(text("small", "원본 재배치 필요"));
-      tr.append(name, text("td", names[d.domain] || "미분류"), statusCell, text("td", num(d.chunks)),
+      const chunks = text("td", num(d.chunks));
+      if (d.index_consistent === false) chunks.append(text("small", "마지막 확정 수량 · 동기화 미완료", "issue"));
+      else if (d.chunks && d.status !== "ready") chunks.append(text("small", "마지막 확정 수량"));
+      tr.append(name, text("td", names[d.domain] || "미분류"), statusCell, chunks,
         text("td", date(d.updated_at)), actions);
       list.append(tr);
     }
