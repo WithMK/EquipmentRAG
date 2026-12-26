@@ -328,6 +328,12 @@ def load_config(
     except (OSError, UnicodeError, yaml.YAMLError) as exc:
         raise ConfigError(f"Unable to read configuration: {path}") from exc
 
+    return parse_config(parsed, path, resolve_generation=resolve_generation, reranker=reranker)
+
+
+def parse_config(parsed: Mapping[str, Any], path: Path, *, resolve_generation: bool = True,
+                 reranker: str | None = None) -> AppConfig:
+    """Validate one already-read YAML snapshot using the same path bindings as load_config."""
     if not isinstance(parsed, Mapping):
         raise ConfigError("Configuration root must be a mapping")
 
@@ -407,14 +413,18 @@ def load_config(
         raise ConfigError("embedding.precision must be auto or float16")
     limit = _positive_int(embedding, "vram_limit_mib", "embedding") if "vram_limit_mib" in embedding else None
     fallback = _boolean(embedding, "cpu_fallback", "embedding") if "cpu_fallback" in embedding else False
-    if search_config.reranker in ("base", "nano") and search_config.reranker_device.startswith("cuda"):
+    gpu_reranker = (search_config.reranker in ("base", "nano")
+                    and search_config.reranker_device.startswith("cuda"))
+    if gpu_reranker:
         # Upgrading an auto-device YAML must not leave BGE outside the managed GPU budget.
         if device is None:
             device = search_config.reranker_device
         if device.startswith("cuda") and limit is None:
             limit = DEFAULT_GPU_MIB
             fallback = embedding.get("cpu_fallback", True)
-    if (limit or fallback or precision != "auto") and not re.fullmatch(r"cuda(?::[0-9]+)?", device or ""):
+    # A CPU embedding can still supply the shared allocator limit for a CUDA KURE model.
+    embedding_limit = limit and not (device == "cpu" and gpu_reranker)
+    if (embedding_limit or fallback or precision != "auto") and not re.fullmatch(r"cuda(?::[0-9]+)?", device or ""):
         raise ConfigError("GPU options require embedding.device cuda or cuda:N")
 
     context = _positive_int(llm, "context_tokens", "llm") if "context_tokens" in llm else None

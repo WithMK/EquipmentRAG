@@ -96,6 +96,27 @@ class ResourceTests(ResourceFixture):
         self.assertNotIn(str(self.root), str(data))
         self.assertIsNot(LocalEmbeddingService.shared(self.cfg.embedding), models[0])
 
+    def test_driver_counter_failure_does_not_disable_management_or_reload_model(self):
+        api = ApiApplication(replace(self.cfg, embedding=self.gpu))
+        service = LocalEmbeddingService.shared(self.gpu)
+        service.load()
+
+        def unavailable(index):
+            raise RuntimeError("driver temporarily unavailable")
+
+        for counter in ("mem_get_info", "memory_reserved"):
+            with self.subTest(counter=counter), patch.object(self.cuda, counter, unavailable):
+                status, result = api.dispatch("GET", "/v1/resources")
+                self.assertEqual(status, 200)
+                info = result["embedding"]
+                self.assertTrue(info["memory_unavailable"])
+                self.assertTrue(info["loaded"])
+                self.assertNotIn("free_mib", info)
+        recovered = api.dispatch("GET", "/v1/resources")[1]["embedding"]
+        self.assertNotIn("memory_unavailable", recovered)
+        self.assertEqual((recovered["gpu_index"], recovered["free_mib"]), (0, 8000))
+        self.factory.assert_called_once()
+
     def test_oom_retries_preserve_order_and_stick_to_reduced_batch(self):
         service = LocalEmbeddingService(self.gpu)
         # Raise fresh errors. A mock storing exception instances also stores

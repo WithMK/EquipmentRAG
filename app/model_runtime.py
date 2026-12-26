@@ -122,13 +122,19 @@ class LocalModelRuntime:
                         effective_limit_mib=None, oom_count=self._oom_count, fallback=self._fallback)
             if self._gpu is not None:
                 cuda, i = self._torch.cuda, self._gpu
-                free, total = cuda.mem_get_info(i)
-                if i in _cuda_limits:
-                    data["effective_limit_mib"] = round(_cuda_limits[i] * total / 2**20)
-                data.update(free_mib=free // 2**20, total_mib=total // 2**20,
-                            allocated_mib=cuda.memory_allocated(i) // 2**20,
-                            reserved_mib=cuda.memory_reserved(i) // 2**20,
-                            peak_reserved_mib=cuda.max_memory_reserved(i) // 2**20)
+                data["gpu_index"] = i
+                try:
+                    free, total = cuda.mem_get_info(i)
+                    data.update(free_mib=free // 2**20, total_mib=total // 2**20,
+                                allocated_mib=cuda.memory_allocated(i) // 2**20,
+                                reserved_mib=cuda.memory_reserved(i) // 2**20,
+                                peak_reserved_mib=cuda.max_memory_reserved(i) // 2**20)
+                except (RuntimeError, OSError, ValueError, AssertionError, AttributeError):
+                    # Keep the management UI available even if a driver query fails.
+                    data["memory_unavailable"] = True
+                else:
+                    if i in _cuda_limits:
+                        data["effective_limit_mib"] = round(_cuda_limits[i] * total / 2**20)
             return data
 
     def _cuda_oom(self, exc):

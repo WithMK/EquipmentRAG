@@ -301,3 +301,49 @@ progress { accent-color: var(--green); width: 100%; display: block; height: 13px
   .pager { border-top: 1px solid var(--line); }
   .filters select { flex: 1; }
 }
+
+/* Runtime profile selector */
+#runtime { margin-bottom: 20px; }
+#runtime .toolbar { flex-wrap: wrap; }
+#runtime h3, #profile-status { margin: 0; }
+#gpu-hint { border-radius: 18px; color: var(--green); font-weight: 700; background: var(--green-soft); padding: 5px 12px; font-size: 12px; }
+#active-profile { background: #f5f8fb; border-radius: 8px; padding: 10px 14px; margin: 14px 0 18px; }
+#active-profile > div { display: grid; grid-template-columns: 68px 1fr; gap: 8px; font-size: 12px; color: #4c657b; line-height: 1.8; overflow-wrap: anywhere; }
+#active-profile b { color: var(--ink); }
+#profile-fields { border: 0; margin: 0; padding: 0; min-width: 0; }
+#presets, .profile-grid { display: grid; gap: 12px; }
+#presets { grid-template-columns: repeat(6, minmax(0, 1fr)); margin-bottom: 20px; }
+#presets button { height: auto; display: grid; gap: 4px; padding: 12px 4px; text-align: center; white-space: normal; }
+#presets button[aria-pressed=true] { color: var(--green); background: #effaf7; box-shadow: inset 0 0 0 1px var(--green); border-color: var(--green); }
+#presets strong { font-size: 15px; }
+#presets strong span { margin-left: 5px; color: white; background: var(--green); padding: 2px 5px; border-radius: 5px; font-size: 10px; vertical-align: 2px; }
+#presets small { font-size: 11px; font-weight: 500; }
+.profile-grid { grid-template-columns: 1.5fr 1fr 1fr 1fr; margin-bottom: 14px; }
+.profile-grid label { min-width: 0; margin: 0; }
+.profile-grid :is(input, select) { display: block; margin-top: 5px; height: 40px; padding: 0 10px; font-weight: 500; }
+.profile-grid :disabled { color: #8798a7; background: #f5f8fa; }
+#profile-checks { display: flex; gap: 4px 17px; flex-wrap: wrap; margin: 18px 0 10px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+#profile-checks span::before { content: ""; display: inline-block; width: 7px; height: 7px; background: #dc9031; margin-right: 6px; border-radius: 50%; }
+#profile-checks .found::before { background: #139378; }
+#profile-warnings { color: #875812; background: #fff7e8; padding: 10px 14px; border-radius: 7px; line-height: 1.75; font-size: 12px; overflow-wrap: anywhere; }
+.profile-error { color: var(--danger); font-weight: 600; }
+#profile .actions { border-top: 1px solid var(--line); padding-top: 15px; margin-bottom: 6px; align-items: center; }
+#profile-note { margin: 0 auto 0 0; font-size: 12px; color: var(--ink); }
+#runtime #profile-status { font-size: 12px; }
+@media (max-width: 1160px) {
+  #presets { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .profile-grid { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 600px) {
+  #presets, .profile-grid { gap: 8px; }
+  #presets strong { font-size: 13px; }
+  #presets strong span { font-size: 9px; margin-left: 2px; padding: 1px 3px; }
+  #presets small { font-size: 10px; }
+  #active-profile > div { grid-template-columns: 52px minmax(0, 1fr); }
+  #active-profile > div + div { margin-top: 8px; }
+  .profile-grid label:has(#llm-model) { grid-column: 1 / -1; }
+  #profile-note { width: 100%; }
+}
+@media (max-width: 390px) {
+  #presets { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

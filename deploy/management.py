@@ -13,21 +13,20 @@ import tempfile
 import threading
 import time
 
-import yaml
-
-from app.config import load_config
 from app.evaluation import EvaluationError
 from app.ingestion import validate_upload
 from app.operations import ApiRequestError
 from app.quality import GUIDANCE
 from app.quality_run import run, share_report
 from app.retrieval.reranker import LocalCrossEncoderReranker
+from deploy.profiles import Profiles
 
 FOLDERS = {"work": "01_Work", "equipment": "02_Equipment", "reference": "03_Reference"}
 ACTIONS = {
     "open": (), "status": (), "resources": (), "preview": (), "scan": (), "reindex": (),
     "upload": ("domain", "filename", "content_base64"),
     "document": ("id", "version", "operation"),
+    "profiles": (), "vram": ("settings", "revision"),
     "profile": ("name", "device"), "evaluate": ("mode", "dataset"),
 }
 
@@ -73,49 +72,6 @@ def _ram():
     return None
 
 
-def _available(path, profile):
-    files = ["config.json", "tokenizer.json"]
-    if profile == "base":
-        files += ["modules.json", "1_LogitScore/config.json", "chat_template.jinja"]
-    return (all((path / name).is_file() for name in files)
-            and any((path / name).is_file() for name in ("model.safetensors", "pytorch_model.bin")))
-
-
-def _save_profile(path, original, name, device):
-    """Replace only two scalar nodes. Preserve comments, path bindings and line endings."""
-    if path.is_symlink() or path.read_bytes() != original:
-        raise ValueError("설정 파일이 바뀌었습니다. 재시작 후 다시 확인하세요.")
-    text = original.decode("utf-8-sig")
-    node = yaml.compose(text, Loader=yaml.SafeLoader)
-    search = next(v for k, v in node.value if k.value == "search")
-    values = {"reranker": name, "reranker_device": device}
-    fields = [(k.value, v) for k, v in search.value if k.value in values]
-    if (len(fields) != 2 or len(dict(fields)) != 2 or any(not isinstance(v, yaml.ScalarNode) for _, v in fields)
-            or any(isinstance(t, (yaml.AliasToken, yaml.AnchorToken)) for t in yaml.scan(text))):
-        raise ValueError("runtime.yaml의 search에 reranker와 reranker_device를 직접 지정하세요.")
-    expected = yaml.safe_load(text)
-    expected["search"].update(values)
-    for key, value in reversed(fields):
-        text = text[:value.start_mark.index] + json.dumps(values[key]) + text[value.end_mark.index:]
-    if yaml.safe_load(text) != expected:
-        raise ValueError("설정 변경 범위를 확인하세요.")
-    content = text.encode("utf-8-sig" if original.startswith(b"\xef\xbb\xbf") else "utf-8")
-    # Keep the same parent when validating so relative paths resolve exactly as on restart.
-    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".yaml", delete=False) as temp:
-        staged = Path(temp.name)
-    try:
-        staged.write_bytes(content)
-        check = load_config(staged, resolve_generation=False)
-        if check.search.reranker != name or check.search.reranker_device != device:
-            raise ValueError("모델 설정을 확인하세요.")
-        if path.read_bytes() != original:
-            raise ValueError("설정 파일이 바뀌었습니다. 다시 시작하세요.")
-        staged.replace(path)
-    finally:
-        staged.unlink(missing_ok=True)
-    return content
-
-
 class Management:
     def __init__(self, launcher, application):
         self.local = launcher
@@ -128,15 +84,9 @@ class Management:
         self.job = {"busy": False}
         self.last_job = None
         self.preview = self.quality = None
-        self.path = launcher.ROOT / "config/runtime.yaml"
-        self.original = self.path.read_bytes()
-        self.saved = self._selection(self.cfg.search)
+        self.profiles = Profiles(launcher.ROOT / "config/runtime.yaml", self.cfg, launcher.RUNTIME_YAML)
         # Keep one shared instance even before the first interactive search.
         self.reranker = LocalCrossEncoderReranker.shared(self.cfg)
-
-    @staticmethod
-    def _selection(search):
-        return {"name": search.reranker, "device": search.reranker_device or "cuda:0"}
 
     def authorize(self, action, header):
         token = header.removeprefix("Bearer ")
@@ -160,6 +110,8 @@ class Management:
             return {"session": self.key}
         if action == "status":
             return self.status()
+        if action == "profiles":
+            return self.profiles.describe()
         if action == "resources":
             return self.resources()
         with self.lock:
@@ -193,11 +145,13 @@ class Management:
                     preview=self.preview, last_scan=summary.get("observed_at"), errors=summary.get("errors", [])[:20])
 
     def resources(self):
+        def selection(values):
+            return {k: values[k] for k in ("name", "device")}
+
         result = self.app.dispatch("GET", "/v1/resources")[1]
         result.update(ram=_ram(), usage=self.app.last_usage, llm_name=self.cfg.llm.model,
-                      current=self._selection(self.cfg.search), saved=self.saved,
-                      available={p: _available(load_config(self.path, reranker=p, resolve_generation=False)
-                                              .search.reranker_model_path, p) for p in ("nano", "base")})
+                      current=selection(self.profiles.current), saved=selection(self.profiles.snapshot[1]),
+                      available=self.profiles.files())
         return result
 
     def progress(self, done, total):
@@ -241,7 +195,10 @@ class Management:
                 raise ValueError(self.preview["errors"][0])
             return
         if action == "profile":
-            self._profile(data)
+            self.profiles.save(data, self.profiles.snapshot[2], reranker_only=True)
+            return
+        if action == "vram":
+            self.profiles.save(**data)
             return
         if action == "evaluate":
             self.quality = None
@@ -257,18 +214,6 @@ class Management:
         self.local.write_report(self.local.STATE / "summary.json", report)
         if report["errors"]:
             raise ValueError(report["errors"][0])
-
-    def _profile(self, data):
-        name, device = data["name"], data["device"]
-        if (name not in ("nano", "base", "off") or device not in ("cpu", "cuda:0")
-                or self.cfg.search.reranker == "custom"):
-            raise ValueError("지원하는 KURE 프로필을 선택하세요.")
-        if name != "off":
-            config = load_config(self.path, resolve_generation=False, reranker=name)
-            if not _available(config.search.reranker_model_path, name):
-                raise ValueError("선택한 모델의 로컬 파일을 먼저 준비하세요.")
-        self.original = _save_profile(self.path, self.original, name, device)
-        self.saved = data.copy()
 
     def _upload(self, domain, filename, content_base64):
         if domain not in tuple(FOLDERS):

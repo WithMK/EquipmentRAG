@@ -275,6 +275,62 @@ class ChromaStoreTests(unittest.TestCase):
         with self.assertRaisesRegex(VectorStoreError, "does not match"):
             incompatible.open()
 
+    def test_vram_profile_restart_keeps_the_same_chroma_fts_and_document_ids(self):
+        from app.api import ApiApplication
+        from app.document_indexer import IncrementalDocumentIndexer
+        from deploy import launcher, profiles
+        from deploy.management import Management
+        from test_document_indexer import FakeEmbedding
+
+        root = self.temp_path
+        (root / "config").mkdir()
+        shutil.copy(launcher.SOURCE / "config/qwen27b-32k.example.yaml", root / "config/runtime.yaml")
+        folder = root / "documents/02_Equipment"
+        folder.mkdir(parents=True)
+        (folder / "servo.md").write_text("AX12 servo motor", encoding="utf8")
+        model = root / "models/KURE-Reranker-nano"
+        model.mkdir(parents=True)
+        for file in ("tokenizer.json", "config.json", "model.safetensors"):
+            (model / file).write_bytes(b"fixture")
+
+        snapshots = []
+        for tier in (32, 12):
+            launcher.configure(root)
+            cfg = launcher.CFG
+            self.assertEqual(cfg.embedding.vram_limit_mib, profiles.PRESETS[tier].limit)
+            embed = FakeEmbedding()
+            index = IncrementalDocumentIndexer(cfg, embedding=embed)
+            store = index._get_vector_store()
+            self.stores.append(store)
+            app = ApiApplication(cfg, ingestion_root=root / "db/ingestion", ingestion_indexer=index,
+                                 ingestion_key="x" * 32)
+            console = Management(launcher, app)
+            app.ingestion.start()
+            try:
+                report = console.sync(force=True)
+                self.assertFalse(report["errors"], report)
+                self.assertEqual(report["submitted"], int(tier == 32))
+                self.assertEqual(len(embed.calls), int(tier == 32))
+                docs = console.status()["documents"]
+                vector = store.search([1.0, 0.0, 0.0], 1)[0]
+                lexical = index._get_lexical_store().search("servo", 1)[0]
+                self.assertEqual(vector.id, lexical.id)
+                self.assertEqual(len(docs), 1)
+                self.assertEqual(docs[0]["status"], "ready")
+                snapshots.append((docs[0]["id"], docs[0]["version"], vector.id, vector.document))
+                if tier == 32:
+                    with patch("deploy.profiles.detect_gpu", return_value=None), patch("deploy.profiles._get", return_value={}):
+                        info = console.request("profiles", {})
+                    console.request("vram", {"settings": info["presets"][12]["settings"], "revision": info["revision"]})
+                    with patch("deploy.profiles.detect_gpu", return_value=None):
+                        console.process()
+                    self.assertEqual(console.last_job["error"], "")
+                    self.assertEqual(launcher.CFG.llm.context_tokens, 32768)
+            finally:
+                app.ingestion.close()
+                self._stop_chroma()
+        self.assertEqual(snapshots[0], snapshots[1])
+
     def test_reuses_store_with_document_metadata_codec(self) -> None:
         document_config = ChromaConfig(
             path=self.temp_path / "document-chroma",

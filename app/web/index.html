@@ -7,6 +7,7 @@
     <meta name="description" content="폐쇄망 설비 코드와 기술 문서를 검색하는 EquipmentRAG 로컬 화면">
     <title>EquipmentRAG · Local Knowledge Console</title>
     <link rel="stylesheet" href="/assets/styles.css">
+    <script src="/assets/profiles.js" defer></script>
     <script src="/assets/manage.js" defer></script>
     <script src="/assets/app.js" defer></script>
   </head>
@@ -231,15 +232,38 @@
           <article class="box"><h3>확인이 필요한 항목</h3><div id="scan-errors"></div></article>
         </section>
         <section id="model" class="page" hidden>
-          <div class="pair"><article class="box" id="embedding"></article><article class="box" id="reranker"></article></div>
-          <article class="box"><h3>재정렬 모델 설정</h3><p id="saved"></p>
-            <form id="profile" class="actions">
-              <label>모델<select id="profile-name"><option value="nano">KURE Nano</option><option value="base">KURE Base</option><option value="off">사용 안 함</option></select></label>
-              <label>실행 장치<select id="device"><option value="cuda:0">GPU · CUDA 0</option><option value="cpu">CPU</option></select></label>
-              <button type="submit" class="primary job">설정 저장</button>
+          <article class="box" id="runtime">
+            <div class="toolbar"><h3>VRAM 실행 프로필</h3><span id="gpu-hint">장치 확인 중…</span></div>
+            <p id="hardware"></p>
+            <div id="active-profile"></div>
+            <form id="profile" hidden>
+              <fieldset id="profile-fields">
+                <div id="presets" role="group" aria-label="VRAM별 권장 설정"></div>
+                <div class="profile-grid">
+                  <label><span id="llm-label">LLM 모델명</span><input id="llm-model" list="served-models" required maxlength="256" autocomplete="off" spellcheck="false"></label>
+                  <label>컨텍스트 (토큰)<input id="context-size" type="number" min="1" max="1048576" required></label>
+                  <label>최대 출력 (토큰)<input id="output-size" type="number" min="1" max="1048576" required></label>
+                  <label>여유분 (토큰)<input id="safety-size" type="number" min="0" max="1048576" required></label>
+                </div>
+                <datalist id="served-models"></datalist>
+                <div class="profile-grid">
+                  <label>BGE-M3 장치<select id="bge-device"><option value="cuda:0">GPU · CUDA 0</option><option value="cpu">CPU</option></select></label>
+                  <label>리랭커<select id="profile-name"><option value="nano">KURE Nano</option><option value="base">KURE Base</option><option value="off">사용 안 함</option></select></label>
+                  <label>리랭커 장치<select id="device"><option value="cuda:0">GPU · CUDA 0</option><option value="cpu">CPU</option></select></label>
+                  <label>RAG 한도 (MiB)<input id="vram-limit" type="number" min="1" max="1048576" required></label>
+                </div>
+                <div id="profile-checks"></div>
+                <div id="profile-warnings" role="status" hidden></div>
+                <div class="actions">
+                  <p id="profile-note"></p>
+                  <button id="reset-profile" type="button">변경 취소</button>
+                  <button id="save-profile" class="primary" type="submit">설정 저장</button>
+                </div>
+              </fieldset>
             </form>
-            <p>저장 후 Stop.bat과 Start.bat을 차례로 실행하세요. 문서 재색인은 필요 없습니다.</p>
+            <p id="profile-status" role="status"></p>
           </article>
+          <div class="pair"><article class="box" id="embedding"></article><article class="box" id="reranker"></article></div>
         </section>
         <section id="system" class="page" hidden>
           <div class="pair"><article class="box" id="ram"></article><article class="box" id="gpu"></article></div>

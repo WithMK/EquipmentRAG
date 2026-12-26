@@ -26,14 +26,19 @@ HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def configure(root):
-    from app.config import load_config
-    global ROOT, STATE, DOCS, URL, OLLAMA, ROUTE, PROJECT, PORT, INTERVAL, CFG
+    from app.config import parse_config
+    from deploy.profiles import ollama_context
+    global ROOT, STATE, DOCS, URL, OLLAMA, OLLAMA_CONTEXT, ROUTE, PROJECT, PORT, INTERVAL, CFG, RUNTIME_YAML
     ROOT = Path(root).resolve()
     if ROOT.is_relative_to(SOURCE):
         raise ValueError("Keep the runtime outside the checkout")
     path = ROOT / "config/runtime.yaml"
-    CFG = load_config(path)
-    options = yaml.safe_load(path.read_text(encoding="utf-8"))["launcher"]
+    # Keep the exact bytes used at startup, including while waiting for the LLM service.
+    RUNTIME_YAML = path.read_bytes()
+    parsed = yaml.safe_load(RUNTIME_YAML.decode("utf-8"))
+    CFG = parse_config(parsed, path.resolve())
+    options = parsed["launcher"]
+    OLLAMA_CONTEXT = ollama_context(options) if CFG.llm.provider == "ollama" else None
     namespace = options["namespace"]
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", namespace):
         raise ValueError("Invalid namespace")
@@ -400,7 +405,7 @@ def serve():
         binary = Path(os.environ["LOCALAPPDATA"]) / "Programs/Ollama/ollama.exe"
         env = dict(os.environ, OLLAMA_HOST="127.0.0.1:11445",
                    OLLAMA_MODELS=str(ROOT / "models/ollama"), OLLAMA_NO_CLOUD="1",
-                   OLLAMA_CONTEXT_LENGTH="8192", OLLAMA_NUM_PARALLEL="1")
+                   OLLAMA_CONTEXT_LENGTH=str(OLLAMA_CONTEXT), OLLAMA_NUM_PARALLEL="1")
         with open("logs/ollama.log", "ab") as log:
             model = subprocess.Popen([str(binary) if binary.is_file() else shutil.which("ollama.exe"), "serve"],
                                      env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL,
@@ -414,7 +419,8 @@ def serve():
                 try:
                     tags = read_url(OLLAMA + "/api/tags")["models"]
                     if not any(t["name"] == CFG.llm.model for t in tags):
-                        raise RuntimeError("Local model missing")
+                        # Keep local management and evidence search available for recovery.
+                        logging.warning("Configured Ollama model missing. Select an installed model in the UI.")
                     break
                 except OSError:
                     time.sleep(0.5)
