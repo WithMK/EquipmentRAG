@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from app.agent_context import Budget, EvidenceCache, select_context
+from app.agent_context import Budget, EvidenceCache, context_size, select_context
 from app.api import ApiApplication, ApiRequestError
 from app.rag_service import _select_sources
 from test_api import _config, _source
@@ -116,6 +116,55 @@ class SelectionTests(unittest.TestCase):
             result, raw = select_context("진공", [document()], budget)
             self.assertFalse(raw or result["sources"])
             self.assertEqual(result["status"], "INSUFFICIENT_EVIDENCE")
+
+    def test_one_counter_request_counts_the_complete_wire_array(self):
+        docs = [replace(document('진공 "센서" \\ 줄바꿈\n\t🚦'), source_id=f"D{i}", file_name=f"{i}.md")
+                for i in range(8)]
+        counter = Mock(return_value=4000)
+        data, originals = select_context("진공", docs, Budget(), token_counter=counter)
+        self.assertEqual(len(originals), 8)
+        wire = json.dumps(data["sources"], ensure_ascii=False, separators=(",", ":"))
+        counter.assert_called_once_with(wire)
+        stats = data["stats"]
+        self.assertEqual(stats["model_tokens"], 4000)
+        self.assertEqual((stats["context_chars"], stats["estimated_tokens"]), context_size(data["sources"]))
+        self.assertEqual(stats["context_chars"], len(wire))
+
+    def test_exact_budget_replans_whole_sources_and_does_not_keep_provisional_drops(self):
+        docs = [replace(document("진공 센서"), source_id=f"D{i}", file_name=f"{i}.md") for i in range(3)]
+        drops = {}
+        calls = []
+
+        def counter(wire):
+            ids = [v["source_id"] for v in json.loads(wire)]
+            calls.append(ids)
+            return sum(4001 if label == "D0" else 2000 for label in ids)
+
+        data, originals = select_context("진공", docs, Budget(max_sources=2), token_counter=counter,
+                                         drop_reasons=drops)
+        self.assertEqual(calls[0], ["D0", "D1"])
+        self.assertEqual(calls[-1], ["D1", "D2"])
+        self.assertEqual(list(originals), ["D1", "D2"])
+        self.assertEqual(data["stats"]["model_tokens"], 4000)
+        self.assertEqual(drops, {"D0": "token_limit"})
+
+    def test_estimate_does_not_override_an_exact_counter_or_split_signal_pairs(self):
+        docs = [document("DI_12 진공 감지"), replace(document("DO12 출력"), source_id="D2", file_name="Out.md")]
+        query = "DI12와 DO12 비교"
+        def count(wire):
+            return len(json.loads(wire))
+
+        data, sources = select_context(query, docs, Budget(max_tokens=2), token_counter=count)
+        self.assertEqual(len(sources), 2)
+        self.assertGreater(data["stats"]["estimated_tokens"], 2)
+        self.assertEqual(data["stats"]["model_tokens"], 2)
+        for limit in (1, 4000):
+            counter = Mock(side_effect=lambda wire: len(json.loads(wire)) * limit)
+            data, sources = select_context(query, docs, Budget(max_tokens=limit), token_counter=counter)
+            self.assertEqual(data["status"], "INSUFFICIENT_EVIDENCE")
+            self.assertFalse(sources or data["retrieval_id"])
+            self.assertEqual(data["stats"]["model_tokens"], 0)
+            self.assertEqual(counter.call_count, 2)
 
     def test_preserve_r3_fts_evidence_after_selection(self):
         # Exercise the existing, unmodified R0 fixture and evaluator with R3 terms.

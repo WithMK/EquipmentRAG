@@ -1,5 +1,7 @@
 # EquipmentRAG
 
+[Phase 7.9 검색 및 근거 전달 최적화](docs/PHASE79_PERFORMANCE.md)에서 요청별 질문 임베딩 재사용과 토큰 계산 방식을 확인합니다. **품질 평가 → 실모델 진단**에서 호출 횟수와 평균 임베딩 시간을 비교할 수 있습니다.
+
 [Phase 7.8 실모델 진단](docs/PHASE78_DIAGNOSTICS.md)은 **품질 평가**에서 실행합니다. 현장 문서 없이 BGE-M3와 KURE의 검색 품질, 속도, GPU 메모리를 비교하고 선택적으로 LLM 답변을 검사합니다.
 
 [Phase 7.7 VRAM 실행 프로필](docs/PHASE77_VRAM.md)에서 8·12·16·24·32 GB별 권장값을 확인하고 **모델 관리**에서 실행 장치, 리랭커, RAG 메모리 한도와 LLM 컨텍스트를 설정합니다.

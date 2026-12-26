@@ -221,17 +221,26 @@ def remember(state, summary):
     current = dict(format=summary["format"], ranker=summary["ranker"], rounds=summary["rounds"],
                    hit_at_1=ranked["hit_at_1"], recall=ranked["context_recall"],
                    p95_ms=ranked["p95_context_ms"], cases=ranked["cases"], failed=ranked["failed"])
+    # Older baselines contain only the original quality and P95 measurements.
+    stage = summary.get("stages", {}).get("reranked", {})
+    extra = dict(embedding_calls=stage.get("embedding_calls"), embedding_ms=stage.get("embedding_ms"),
+                 mean_context_tokens=ranked.get("mean_context_tokens"))
+
+    def numeric(v):
+        return type(v) in (int, float) and 0 <= v < math.inf
+
     try:
         if not path.is_symlink() and path.is_file() and path.stat().st_size <= 4096:
             with path.open("rb") as file:
                 prior = json.loads(file.read(4096))
             if (isinstance(prior, dict) and prior.get("format") == current["format"]
                     and prior.get("ranker") in ("nano", "base") and prior.get("rounds") in ROUNDS
-                    and all(type(prior[k]) in (int, float) and math.isfinite(prior[k]) and prior[k] >= 0
-                            for k in current if k not in ("format", "ranker"))):
+                    and all(numeric(prior[k]) for k in current if k not in ("format", "ranker"))):
                 summary["previous"] = {key: prior[key] for key in current}
+                summary["previous"].update({key: prior[key] for key in extra if numeric(prior.get(key))})
     except (KeyError, OSError, ValueError, OverflowError, RecursionError):
         pass
+    current.update({key: value for key, value in extra.items() if numeric(value)})
     try:
         with tempfile.NamedTemporaryFile(dir=state, delete=False) as temp:
             staged = Path(temp.name)

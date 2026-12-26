@@ -78,11 +78,26 @@ def evidence_item(source: RagSource, text: str, retrieval_id: str) -> dict:
     return item
 
 
+def _estimate(chars, ascii_chars):
+    return (ascii_chars + 2) // 3 + 2 * (chars - ascii_chars)
+
+
 def context_size(items):
     # Include identifiers, locators, JSON escaping and separators in the estimate.
     data = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
     ascii_count = len(data.encode("ascii", "ignore"))
-    return len(data), (ascii_count + 2) // 3 + 2 * (len(data) - ascii_count)
+    return len(data), _estimate(len(data), ascii_count)
+
+
+@dataclass
+class _Selection:
+    accepted: list[tuple[RagSource, dict]]
+    parts: list[str]
+    drops: dict[str, str]
+    missing: set[str]
+    chars: int
+    estimate: int
+    measured: int
 
 
 def select_context(query, sources, budget: Budget, *, issue=None, history=False, token_counter=None, drop_reasons=None):
@@ -91,8 +106,6 @@ def select_context(query, sources, budget: Budget, *, issue=None, history=False,
     retrieval_id = uuid4().hex
     terms, ids = query_terms(query), exact_terms(query)
     selected, originals = [], {}
-    measured = 0
-    seen = set()
     before = sum(len(s.code) for s in sources)
     issue = issue or context_issue(sources, by_unit=True, history=history)
     reasons = {
@@ -104,16 +117,15 @@ def select_context(query, sources, budget: Budget, *, issue=None, history=False,
 
     # Retain rank within each tier. Cover distinct requested signals before reserving
     # a place for a second source type. Never substitute E-0240 for E-024.
-    missing = requested.copy()
-    remaining = [s for s in sources if s.code.strip() and
-                 (not requested or requested & source_signals(s))]
+    ordered = [s for s in sources if s.code.strip() and
+               (not requested or requested & source_signals(s))]
     related = []
     axis_lookup = bool(part_axes(query))
     if ids and not requested:
         # When a query names a symbol keep references to it, including callers.
         # A similarly named method is not a substitute for the requested one.
         direct = []
-        for source in remaining:
+        for source in ordered:
             body = source_text(source)
             if exact_hit(ids, body):
                 direct.append(source)
@@ -121,54 +133,90 @@ def select_context(query, sources, budget: Budget, *, issue=None, history=False,
                 # The installed-model check has already linked this catalog
                 # entry to the axis, whose tag is local to the equipment.
                 related.append(source)
-        remaining = direct + related if direct else []
-    kinds = set()
-    while status == "SUCCESS" and remaining and len(selected) < budget.max_sources:
-        index = next((i for i, s in enumerate(remaining)
-                      if missing and missing & source_signals(s)), None)
-        if index is None:
-            index = next((i for i, s in enumerate(remaining) if (s.domain or s.source_type) not in kinds), 0)
-        source = remaining.pop(index)
-        if not selected and source in related:
-            break  # No exact hit fit in the budget.
-        text = excerpt(source, terms, ids) if budget.compression else source.code
-        item = evidence_item(source, text, retrieval_id)
-        # Equal excerpts can hide different original paragraphs. Deduplicate only
-        # if both the locator and the unabridged content agree.
-        key = (source.code.strip(), tuple((k, v) for k, v in item.items()
-                                         if k not in ("evidence_id", "source_id", "record_id",
-                                                      "compressed", "text", "code")))
-        if key in seen:
-            continue
-        candidate = [*selected, item]
-        chars, tokens = context_size(candidate)
-        if chars > budget.max_chars:
-            if drop_reasons is not None:
-                drop_reasons[source.source_id] = "character_limit"
-            continue
-        if token_counter:
-            tokens = token_counter(json.dumps(candidate, ensure_ascii=False, separators=(",", ":")))
-        if tokens > budget.max_tokens:
-            if drop_reasons is not None:
-                drop_reasons[source.source_id] = "token_limit"
-            continue
-        measured = tokens
+        ordered = direct + related if direct else []
+    # The proposed order also depends on which earlier items fit. A tight model
+    # budget must redo this choice rather than truncate an already selected list.
+    prepared = {}
+
+    def pick(count=None):
+        enforce_tokens = count is not None or token_counter is None
+        remaining = ordered.copy()
+        missing = requested.copy()
+        kinds, seen = set(), set()
+        accepted, parts, drops = [], [], {}
+        chars = ascii_chars = 2  # Both JSON brackets.
+        estimated = measured = 0
+        while status == "SUCCESS" and remaining and len(accepted) < budget.max_sources:
+            index = next((i for i, s in enumerate(remaining)
+                          if missing and missing & source_signals(s)), None)
+            if index is None:
+                index = next((i for i, s in enumerate(remaining) if (s.domain or s.source_type) not in kinds), 0)
+            source = remaining.pop(index)
+            if not accepted and source in related:
+                break  # No exact hit fit in the budget.
+            if id(source) not in prepared:
+                text = excerpt(source, terms, ids) if budget.compression else source.code
+                item = evidence_item(source, text, retrieval_id)
+                # Equal excerpts may cover different original paragraphs or locators.
+                key = (source.code.strip(), tuple((k, v) for k, v in item.items()
+                                                 if k not in ("evidence_id", "source_id", "record_id",
+                                                              "compressed", "text", "code")))
+                encoded = json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+                prepared[id(source)] = text, item, key, encoded, len(encoded.encode("ascii", "ignore"))
+            text, item, key, encoded, ascii_len = prepared[id(source)]
+            if key in seen:
+                continue
+            comma = int(bool(parts))
+            size = chars + comma + len(encoded)
+            if size > budget.max_chars:
+                drops[source.source_id] = "character_limit"
+                continue
+            ascii_size = ascii_chars + comma + ascii_len
+            estimate = _estimate(size, ascii_size)
+            actual = count("[" + ",".join((*parts, encoded)) + "]") if count else estimate
+            if enforce_tokens and actual > budget.max_tokens:
+                drops[source.source_id] = "token_limit"
+                continue
+            chars, ascii_chars, estimated, measured = size, ascii_size, estimate, actual
+            accepted.append((source, item))
+            parts.append(encoded)
+            if missing:
+                missing -= source_signals(source, text)
+            seen.add(key)
+            kinds.add(source.domain or source.source_type)
+        if len(accepted) == budget.max_sources:
+            for source in remaining:
+                drops[source.source_id] = "source_limit"
+        return _Selection(accepted, parts, drops, missing, chars, estimated, measured)
+
+    selection = pick()
+    if token_counter is not None and selection.parts:
+        # Tokenize a complete proposal once when likely to fit. Counts for
+        # individual JSON fragments cannot safely be added across BPE boundaries.
+        if selection.estimate > budget.max_tokens:
+            selection = pick(token_counter)
+        else:
+            proposal = "[" + ",".join(selection.parts) + "]"
+            measured = token_counter(proposal)
+            if measured <= budget.max_tokens:
+                selection.measured = measured
+            else:
+                def exact(wire):
+                    return measured if wire == proposal else token_counter(wire)
+
+                selection = pick(exact)
+    if drop_reasons is not None:
+        drop_reasons.update(selection.drops)
+    for source, item in selection.accepted:
         if not source.source_id or source.source_id in originals:
             raise ApiRequestError("Invalid source identifiers", status=503)
         selected.append(item)
         originals[source.source_id] = source
-        missing -= source_signals(source, text)
-        seen.add(key)
-        kinds.add(source.domain or source.source_type)
 
-    if drop_reasons is not None and len(selected) == budget.max_sources:
-        for source in remaining:
-            drop_reasons[source.source_id] = "source_limit"
     missing_installation = axis_lookup and not any(s.domain == "equipment" for s in originals.values())
-    if status == "SUCCESS" and (not selected or missing or missing_installation):
+    if status == "SUCCESS" and (not selected or selection.missing or missing_installation):
         selected, originals = [], {}
         status = "INSUFFICIENT_EVIDENCE"
-    chars, tokens = context_size(selected) if selected else (0, 0)
     data = {
         "status": status, "sources": selected, "result_count": len(selected),
         "retrieval_id": retrieval_id if selected else None,
@@ -176,11 +224,12 @@ def select_context(query, sources, budget: Budget, *, issue=None, history=False,
             "candidate_count": len(sources), "candidate_chars": before,
             "selected_original_chars": sum(len(s.code) for s in originals.values()),
             "returned_chars": sum(len(i.get("text", i.get("code", ""))) for i in selected),
-            "context_chars": chars, "estimated_tokens": tokens,
+            "context_chars": selection.chars if selected else 0,
+            "estimated_tokens": selection.estimate if selected else 0,
         },
     }
-    if token_counter:
-        data["stats"]["model_tokens"] = measured if selected else 0
+    if token_counter is not None:
+        data["stats"]["model_tokens"] = selection.measured if selected else 0
     return data, originals
 
 
